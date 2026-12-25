@@ -1,6 +1,8 @@
 using System;
+using System.IO;
 using System.Threading.Tasks;
 using System.Linq;
+using System.Collections.Generic;
 
 // In-memory editors. No clipboard writes, keystrokes, real chat data or accounts.
 internal static class TransferChecks {
@@ -89,6 +91,77 @@ internal static class TransferChecks {
             try{denied.Run(text,text);}catch{blocked=true;}
             Assert(blocked && denied.enters==0 && denied.pastes==0,"unsafe or empty input");
         }
-        Console.WriteLine(passed+" transfer checks passed. No live sends.");
+
+        // ---- smart extraction checks (pure logic, no UIA) ----
+        var rules=ExtractionRules.Default;
+        string longText=new string('x',60);
+        Func<string,string,string,string,ReplyCandidate> candK=(n,c,k,t)=>
+            new ReplyCandidate{Name=n,ClassName=c,Kind=k,Text=t};
+
+        // completion tracker: not-started / streaming / completed / timeout
+        var ct=new CompletionTracker(30000,2);
+        Assert(ct.Observe(false,"",0)==CompletionState.Waiting,"empty signal waits");
+        Assert(ct.Observe(true,"x",500)==CompletionState.Waiting,"stop visible waits");
+        Assert(ct.Observe(false,"",1000)==CompletionState.Waiting,"empty after stop waits");
+        ct=new CompletionTracker(30000,2);
+        ct.Observe(false,"reply text here",0);
+        Assert(ct.Observe(false,"reply text here",500)==CompletionState.Waiting,"one stable poll not enough");
+        Assert(ct.Observe(false,"reply text here",1000)==CompletionState.Done,"stable signal done");
+        ct=new CompletionTracker(30000,2);
+        ct.Observe(false,"a",0);ct.Observe(false,"ab",500);ct.Observe(false,"abc",1000);
+        Assert(ct.Observe(false,"abcd",1500)==CompletionState.Waiting,"changing text waits");
+        ct=new CompletionTracker(30000,2);
+        ct.Observe(true,"x",0);
+        ct.Observe(false,"final answer text",500);
+        ct.Observe(false,"final answer text",1000);
+        Assert(ct.Observe(false,"final answer text",1500)==CompletionState.Waiting,"post-stop settle");
+        Assert(ct.Observe(false,"final answer text",2000)==CompletionState.Done,"post-stop done");
+        ct=new CompletionTracker(1000,2);
+        ct.Observe(false,"",0);
+        Assert(ct.Observe(false,"",2000)==CompletionState.Timeout,"completion timeout");
+
+        // ignore filtering: thinking + tool log + final answer
+        var cands=new List<ReplyCandidate>{
+            candK("Thought","think-block","","Let me think "+longText),
+            candK("Exec","tool-log","","Running command "+longText),
+            candK("Reply","ds-message","ds-message",longText)
+        };
+        var res=SmartExtract.Pick("DeepSeek",cands,rules);
+        Assert(res.Ok && res.Text==longText,"final answer picked over chrome");
+        Assert(res.Filtered.Count>=2,"intermediate blocks filtered");
+
+        // confidence failures
+        res=SmartExtract.Pick("DeepSeek",new List<ReplyCandidate>{
+            candK("R","ds-message","ds-message","Let me think step by step "+longText)},rules);
+        Assert(!res.Ok && res.Error=="intermediate-markers","marker abort");
+        res=SmartExtract.Pick("DeepSeek",new List<ReplyCandidate>{
+            candK("R","ds-message","ds-message","short")},rules);
+        Assert(!res.Ok && res.Error=="too-short","short abort");
+        res=SmartExtract.Pick("DeepSeek",new List<ReplyCandidate>{
+            candK("R","ds-message","ds-message","")},rules);
+        Assert(!res.Ok && res.Error=="empty","empty abort");
+        res=SmartExtract.Pick("ChatGPT",new List<ReplyCandidate>{
+            candK("A","msg","","aaa"+longText),candK("B","msg","","bbb"+longText)},rules);
+        Assert(!res.Ok && res.Error=="multiple-candidates","ambiguous abort");
+        res=SmartExtract.Pick("ChatGPT",new List<ReplyCandidate>{
+            candK("copy","btn","clipboard-copy",longText)},rules);
+        Assert(res.Ok,"single candidate passes");
+
+        // config load: example json parses; missing app -> defaults; missing file -> defaults
+        string jpath=Path.Combine(Path.GetTempPath(),"aicont-rules-test.json");
+        File.WriteAllText(jpath,
+            "{\"defaults\":{\"min_chars\":5},\"apps\":{\"TestApp\":{\"final_answer_patterns\":[\"final\"]}}}");
+        var loaded=ExtractionRules.Load(jpath);
+        File.Delete(jpath);
+        Assert(loaded.MinChars==5,"config min_chars parsed");
+        Assert(loaded.For("TestApp")!=null,"config app entry parsed");
+        Assert(loaded.For("NoSuchApp")==null,"missing app falls back");
+        Assert(ExtractionRules.Load(jpath).MinChars==20,"missing file -> defaults");
+        res=SmartExtract.Pick("TestApp",new List<ReplyCandidate>{
+            candK("x","other","","ccc"+longText),
+            candK("y","final-block","","ddd"+longText)},loaded);
+        Assert(res.Ok && res.Picked.Contains("final-block"),"app final pattern wins");
+
+        Console.WriteLine(passed+" checks passed. No live sends.");
     }
 }

@@ -654,3 +654,30 @@ need restarting after machine reboot. Checkpoints provide at-least-once
 execution and cannot make external actions exactly once. The demo's fixed
 code verifier is specific to this example. General repository edits still
 require independent tests and review. No unattended service was installed.
+
+## Smart reply extraction — desktop overlay (addendum)
+
+Date: this pass. Scope: `desktop/` only; `extension/` and the Python
+suite untouched.
+
+Built: `desktop/Extraction.cs` — completion tracking
+(`CompletionTracker`: stop-button signal + content stability, 500 ms
+polls, 30 s timeout), per-app ignore/final-answer/marker rules loaded
+at runtime from `desktop/extraction_rules.json` (missing file or app
+entry falls back to built-in defaults), and `SmartExtract.Pick`
+confidence gating (empty, <20 chars, still streaming, multiple
+unmatched candidates, intermediate markers → refuse with "Could not
+confidently identify the final AI response — try selecting it
+manually."). `ChatBridge.CaptureReply` now waits for completion,
+gathers candidates (all assistant `ds-message` blocks on DeepSeek; the
+app's own Copy button elsewhere), and sends only a confident pick.
+Tier order is unchanged: Selection > Clipboard > Prompt > Reply. A
+read-only "Preview reply" mode-menu item shows what would be sent and
+what was filtered.
+
+Confidence failure modes verified by unit checks only: empty, short,
+streaming/timeout, ambiguous candidates, and intermediate markers all
+abort before any paste. **Live submits were NOT tested** (operator
+approval pending; quota preservation). C# checks: 59 pass via
+`scripts\build_overlay.ps1` (includes the 20-pair switch test and the
+TransferChecks harness). Python suite unchanged.

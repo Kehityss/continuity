@@ -677,6 +677,17 @@ extract it first. The install helper does this for you. The zip is
 for archiving/sharing, not for one-step installation. `dist/` is
 git-ignored.
 
+## Windows overlay (desktop/)
+
+`desktop/` contains an independent C#/WinForms companion — "AI
+Continuity for Windows" — that relays between the ChatGPT, Devin
+Local, Antigravity and DeepSeek desktop/web apps via Windows UI
+Automation plus the clipboard (no DOM selectors). Its Reply tier uses
+smart extraction: it waits for the answer to finish streaming, filters
+thinking/tool/UI chrome through `desktop/extraction_rules.json`, and
+refuses to send when it cannot confidently identify the final answer.
+Build with `scripts\build_overlay.ps1`; see `desktop/README.md`.
+
 ## Remaining gaps
 
 - Steps are sequential only — dependency gating (`depends_on` →

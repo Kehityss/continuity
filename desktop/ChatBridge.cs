@@ -125,7 +125,7 @@ internal static class Bridge {
     }
     static E ReplyButton(E root,string site) {
         var buttons=Actions(root);
-        if(buttons.Any(b=>Regex.IsMatch(b.Current.Name,"^Stop( generating)?$",RegexOptions.IgnoreCase) && !b.Current.IsOffscreen))
+        if(StopVisible(root))
             return null;
         if(site=="Devin" || site=="ChatGPT") {
             string marker=site=="Devin"?"Good response":"Read aloud";
@@ -141,9 +141,12 @@ internal static class Bridge {
         }
         return buttons.LastOrDefault(b=>Regex.IsMatch(b.Current.Name,"^Copy (response|answer|last response)$",RegexOptions.IgnoreCase));
     }
-    // DeepSeek exposes the answer body as a message group with a row of actions.
-    static E DeepSeekAnswer(E doc) {
+    // DeepSeek exposes answer blocks as message groups with a row of actions.
+    // Returns ALL assistant message blocks in document order (oldest -> newest);
+    // the last element is the latest reply.
+    static E[] DeepSeekAnswerBlocks(E doc) {
         var walker=TreeWalker.ControlViewWalker;
+        var hits=new List<E>();
         foreach(var el in Find(doc,Type(C.Group)).Reverse()) {
             if(!Regex.IsMatch(el.Current.ClassName??"",@"\bds-message\b")) continue;
             var sibling=walker.GetNextSibling(el);
@@ -152,9 +155,20 @@ internal static class Bridge {
                   sibling.Current.ClassName.Contains("ds-button")) {
                 count++; sibling=walker.GetNextSibling(sibling);
             }
-            if(count>=3) return el;
+            if(count>=3) hits.Add(el);
         }
-        return null;
+        hits.Reverse();
+        return hits.ToArray();
+    }
+    static E DeepSeekAnswer(E doc) {
+        var blocks=DeepSeekAnswerBlocks(doc);
+        return blocks.Length==0 ? null : blocks[blocks.Length-1];
+    }
+    // A visible Stop/Stop-generating button means the provider is still
+    // streaming. Used by both the reply-button lookup and completion wait.
+    static bool StopVisible(E root) {
+        return Actions(root).Any(b=>Regex.IsMatch(b.Current.Name,"^Stop( generating)?$",
+            RegexOptions.IgnoreCase) && !b.Current.IsOffscreen);
     }
     internal static void Guard(string text) {
         if(String.IsNullOrWhiteSpace(text)) throw new Exception("No message found.");
@@ -234,25 +248,127 @@ internal static class Bridge {
             ()=>Value(Editor(root,site)),()=>CaptureReply(root,source,site),status);
         return input;
     }
-    static async Task<string> CaptureReply(E root,IntPtr source,string site) {
-        string reply="";
+    // ---- smart reply extraction (completion wait + candidate filter) ----
+    static ExtractionRules rules;
+    static ExtractionRules Rules(){
+        if(rules!=null) return rules;
+        var exe=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"extraction_rules.json");
+        var local=Path.Combine(Local,"AI-Continuity","extraction_rules.json");
+        rules=File.Exists(exe)?ExtractionRules.Load(exe)
+            :File.Exists(local)?ExtractionRules.Load(local)
+            :ExtractionRules.Default;
+        return rules;
+    }
+
+    // A cheap per-poll "is there a finished reply yet" signal.
+    // DeepSeek: the latest answer block's text (grows while streaming).
+    // Other apps: whether the copy/reply button exists yet.
+    static string PeekReplySignal(E root,string site){
         if(site=="DeepSeek"){
-            var block=DeepSeekAnswer(root);
+            var blocks=DeepSeekAnswerBlocks(root);
+            if(blocks.Length==0) return "";
             object pattern;
-            if(block!=null && root.TryGetCurrentPattern(TextPattern.Pattern,out pattern))
-                reply=((TextPattern)pattern).RangeFromChild(block).GetText(-1);
+            if(root.TryGetCurrentPattern(TextPattern.Pattern,out pattern))
+                return ((TextPattern)pattern).RangeFromChild(blocks[blocks.Length-1]).GetText(-1) ?? "";
+            return "";
         }
-        if(reply==""){
-            var copy=ReplyButton(root,site);
-            if(copy==null || GetForegroundWindow()!=source || Identify(source)!=site)
-                throw new Exception("No finished reply detected. Try Prompt.");
-            uint before=GetClipboardSequenceNumber();
-            ((InvokePattern)copy.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
-            for(int i=0;i<25 && before==GetClipboardSequenceNumber();i++) await Task.Delay(40);
-            if(before==GetClipboardSequenceNumber() || Pid(GetClipboardOwner())!=Pid(source))
-                throw new Exception("Could not confirm the copied reply.");
-            reply=ReadClipboard(GetClipboardSequenceNumber());
+        return ReplyButton(root,site)!=null ? "ready" : "";
+    }
+
+    // Wait until the provider finishes generating. Returns false on
+    // timeout — the caller must NOT send in that case.
+    static async Task<bool> WaitForReplyDone(E root,string site,Action<string> status){
+        var r=Rules();
+        var tracker=new CompletionTracker(r.TimeoutMs,r.StablePolls);
+        var clock=Stopwatch.StartNew();
+        bool noted=false;
+        while(true){
+            var state=tracker.Observe(StopVisible(root),PeekReplySignal(root,site),clock.ElapsedMilliseconds);
+            if(state==CompletionState.Done) return true;
+            if(state==CompletionState.Timeout){
+                if(status!=null) status("Reply still generating — not sent.");
+                return false;
+            }
+            if(!noted && clock.ElapsedMilliseconds>1500 && status!=null){
+                status("Waiting for reply to finish…");noted=true;
+            }
+            await Task.Delay(r.PollMs);
         }
+    }
+
+    // Collect candidate reply blocks for SmartExtract.Pick.
+    // DeepSeek: every assistant ds-message block (text via TextPattern).
+    // Other apps: the app's own Copy button -> clipboard (existing path).
+    static async Task<List<ReplyCandidate>> ReplyCandidates(E root,IntPtr source,string site){
+        var list=new List<ReplyCandidate>();
+        if(site=="DeepSeek"){
+            object pattern;
+            bool has=root.TryGetCurrentPattern(TextPattern.Pattern,out pattern);
+            foreach(var block in DeepSeekAnswerBlocks(root)){
+                string text="";
+                if(has) text=((TextPattern)pattern).RangeFromChild(block).GetText(-1) ?? "";
+                list.Add(new ReplyCandidate{
+                    Name=block.Current.Name??"",ClassName=block.Current.ClassName??"",
+                    Kind="ds-message",Text=text});
+            }
+            return list;
+        }
+        var copy=ReplyButton(root,site);
+        if(copy==null || GetForegroundWindow()!=source || Identify(source)!=site)
+            throw new Exception("No finished reply detected. Try Prompt.");
+        uint before=GetClipboardSequenceNumber();
+        ((InvokePattern)copy.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        for(int i=0;i<25 && before==GetClipboardSequenceNumber();i++) await Task.Delay(40);
+        if(before==GetClipboardSequenceNumber() || Pid(GetClipboardOwner())!=Pid(source))
+            throw new Exception("Could not confirm the copied reply.");
+        string reply=ReadClipboard(GetClipboardSequenceNumber());
+        list.Add(new ReplyCandidate{
+            Name=copy.Current.Name??"",ClassName=copy.Current.ClassName??"",
+            Kind="clipboard-copy",Text=reply});
+        return list;
+    }
+
+    // Read-only preview for the overlay's "Preview reply" menu item.
+    // Never sends; may invoke the app's Copy button (clipboard side effect
+    // only — same mechanism Send already uses).
+    public static async Task<string> PreviewReply(IntPtr source,string site){
+        E root=Root(source,site);
+        if(root==null) throw new Exception("Open the source chat again.");
+        bool generating=StopVisible(root);
+        var candidates=await ReplyCandidates(root,source,site);
+        var result=SmartExtract.Pick(site,candidates,Rules());
+        var sb=new System.Text.StringBuilder();
+        sb.AppendLine("Site: "+site+(generating?"  [stop button visible — still generating]":""));
+        sb.AppendLine("Candidates: "+candidates.Count);
+        if(result.Ok){
+            sb.AppendLine("PICKED: "+result.Picked);
+            sb.AppendLine("---");
+            sb.AppendLine(result.Text);
+        } else {
+            sb.AppendLine("NOT CONFIDENT: "+result.Error);
+            sb.AppendLine(SmartExtract.ConfidenceMessage);
+        }
+        if(result.Notes.Count>0){
+            sb.AppendLine("--- notes ---");
+            foreach(var n in result.Notes) sb.AppendLine(n);
+        }
+        if(result.Filtered.Count>0){
+            sb.AppendLine("--- filtered out ---");
+            foreach(var f in result.Filtered) sb.AppendLine(f);
+        }
+        return sb.ToString();
+    }
+
+    // Tier 4 of Auto (and explicit Reply mode): wait for completion,
+    // gather candidates, keep only the confident final answer.
+    // Tier order is unchanged — Selection > Clipboard > Prompt > Reply.
+    static async Task<string> CaptureReply(E root,IntPtr source,string site) {
+        if(!await WaitForReplyDone(root,site,null))
+            throw new Exception("Reply did not finish in time. Try Prompt or select manually.");
+        var candidates=await ReplyCandidates(root,source,site);
+        var result=SmartExtract.Pick(site,candidates,Rules());
+        if(!result.Ok) throw new Exception(SmartExtract.ConfidenceMessage);
+        var reply=result.Text;
         Guard(reply);
         return reply;
     }

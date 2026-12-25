@@ -1,0 +1,42 @@
+{
+  "defaults": {
+    "min_chars": 20,
+    "poll_ms": 500,
+    "timeout_ms": 30000,
+    "stable_polls": 2,
+    "intermediate_markers": [
+      "Let me think", "I need to think", "Thinking...", "Analyzing",
+      "Calling tool", "tool call", "Running command", "Chain-of-thought",
+      "Reasoning:", "Step-by-step thinking"
+    ],
+    "ignore_patterns": [
+      "think", "reason", "chain.of.thought", "tool", "execut",
+      "trace", "spinner", "copied", "timestamp", "you said",
+      "assistant said", "sidebar", "tip", "draft", "regenerate",
+      "share", "thumb", "citation", "source"
+    ],
+    "final_answer_patterns": []
+  },
+  "apps": {
+    "DeepSeek": {
+      "final_answer_patterns": ["ds-message"],
+      "ignore_patterns": ["ds-button", "ds-icon", "ds-scroll-area-header"]
+    },
+    "Gemini": {
+      "final_answer_patterns": ["model-response", "message-content"],
+      "ignore_patterns": ["copy", "regenerate", "share", "thumb", "citation", "source", "draft"]
+    },
+    "ChatGPT": {
+      "final_answer_patterns": ["markdown", "prosemirror"],
+      "ignore_patterns": ["copy", "read aloud", "good response", "edit message", "timestamp"]
+    },
+    "Devin": {
+      "final_answer_patterns": ["slate", "markdown"],
+      "ignore_patterns": ["copy", "good response", "timestamp"]
+    },
+    "Antigravity": {
+      "final_answer_patterns": ["lexical", "prosemirror", "chat-response"],
+      "ignore_patterns": ["copy", "timestamp", "tool", "execut"]
+    }
+  }
+}

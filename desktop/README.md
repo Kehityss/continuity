@@ -18,6 +18,33 @@ Supported targets are ChatGPT for Windows, Devin Local, Antigravity, and the Dee
 
 **Privacy.** Send uses the Windows clipboard, which can be retained by clipboard history or sync. Do not use it for secrets or private project data. The helper stores only the pair and screen position in the local AI-Continuity folder. It does not install a service, open a network port, or start at login.
 
+## Smart reply extraction
+
+The **Reply** tier (and the last fallback in **Auto**) now does more than grab the newest answer:
+
+- **Completion detection.** Before reading, it waits until the provider finishes. A visible Stop/Stop-generating button means streaming; the reply signal (answer text on DeepSeek, the reply button elsewhere) must stay unchanged for consecutive 500 ms polls. If nothing stabilises within 30 s, Send aborts — it never pastes a half-written reply.
+- **Final-answer extraction.** Candidate blocks are filtered by per-app rules: thinking/reasoning blocks, tool-call and execution logs, copy/regenerate/share buttons, timestamps and sidebar tips are ignored. When a UI marks a final-answer container, the latest match wins. DeepSeek contributes every assistant `ds-message` block; other apps contribute the text from the app's own Copy button.
+- **Confidence fail-safe.** Send refuses with "Could not confidently identify the final AI response — try selecting it manually." when the result is empty, under 20 characters, still streaming, ambiguous between multiple blocks, or contains intermediate markers ("Let me think", "Analyzing...", "Calling tool", ...).
+- **Preview.** The mode menu's **Preview reply** item shows exactly what the Reply tier would send and what it filtered out — read-only, never sends.
+
+Rules live in `extraction_rules.json` (copied next to the exe by the build; `%LOCALAPPDATA%\AI-Continuity\extraction_rules.json` overrides it). Format:
+
+```json
+{
+  "defaults": { "min_chars": 20, "poll_ms": 500, "timeout_ms": 30000,
+    "stable_polls": 2,
+    "intermediate_markers": ["Let me think", "Analyzing"],
+    "ignore_patterns": ["think", "tool", "timestamp"],
+    "final_answer_patterns": [] },
+  "apps": {
+    "DeepSeek": { "final_answer_patterns": ["ds-message"],
+                  "ignore_patterns": ["ds-button"] }
+  }
+}
+```
+
+Patterns are case-insensitive regexes matched against each block's UIA name/class/kind; app entries **add** to the defaults. Missing file or missing app entry falls back to built-in defaults — a UI change is a config edit, not a rebuild.
+
 ## Developer checks
 
 From the project root in PowerShell, run `.\scripts\build_overlay.ps1` to compile with the installed .NET Framework compiler and test all 20 ordered pairs. Run `.\dist\AI-Continuity.exe --check | Out-String` to report supported controls without extracting replies or sending text. Run the executable without flags to show the bar. The executable uses Windows UI Automation. Detection depends on the English labels and installed program locations in this setup.

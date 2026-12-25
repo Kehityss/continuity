@@ -147,7 +147,30 @@ internal sealed class Overlay : Form {
             };
             menu.Items.Add(item);
         }
+        if(button==mode){
+            var pv=new ToolStripMenuItem("Preview reply");
+            pv.Click+=(s,e)=>PreviewReply();
+            menu.Items.Add(pv);
+        }
         menu.Show(button,new Point(0,button.Height+3));
+    }
+    // Read-only extraction preview: shows what the Reply tier WOULD send
+    // and what it filtered. Never pastes, never sends.
+    async void PreviewReply(){
+        if(busy || source==IntPtr.Zero) return;
+        var hwnd=source; string site=pair.Left;
+        if(hwnd!=Bridge.GetForegroundWindow() || Bridge.Identify(hwnd)!=site){
+            Feedback("Select the source chat first.");return;
+        }
+        busy=true;UpdateLabels();
+        try{
+            Feedback("Reading "+site+"…");
+            string report=await Bridge.PreviewReply(hwnd,site);
+            MessageBox.Show(report,"AI Continuity — extraction preview",
+                MessageBoxButtons.OK,MessageBoxIcon.Information);
+        }catch(Exception ex){
+            Feedback(ex.Message);
+        }finally{busy=false;send.Text="Send  →";UpdateLabels();Follow(null,null);}
     }
     async void Follow(object sender,EventArgs e){
         if(paused || busy || saving || checking || dragging || menu.Visible) return;
