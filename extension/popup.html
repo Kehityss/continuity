@@ -1,116 +1,50 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="en">
 <head>
-  <meta charset="utf-8">
-  <style>
-    body {
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      font-size: 12px;
-      width: 460px;
-      margin: 0;
-      padding: 12px;
-      color: #ddd;
-      background: #1e1e1e;
-    }
-    h2 { font-size: 13px; margin: 14px 0 6px; }
-    h2:first-child { margin-top: 0; }
-    label { display: block; margin: 8px 0 2px; color: #aaa; }
-    textarea {
-      width: 100%;
-      box-sizing: border-box;
-      font-family: Consolas, monospace;
-      font-size: 11px;
-      background: #2d2d2d;
-      color: #ddd;
-      border: 1px solid #444;
-      border-radius: 4px;
-      padding: 6px;
-      resize: vertical;
-    }
-    .row { display: flex; align-items: center; gap: 6px; margin: 8px 0; }
-    .hint { color: #888; font-size: 11px; margin: 2px 0 6px; }
-    button {
-      background: #2563eb;
-      color: #fff;
-      border: none;
-      border-radius: 4px;
-      padding: 6px 12px;
-      cursor: pointer;
-      font-size: 12px;
-    }
-    button.secondary { background: #444; }
-    #status { margin-top: 10px; color: #86efac; min-height: 14px; }
-    #status.err { color: #fca5a5; }
-    #selftest-results { margin: 6px 0 4px; font-family: Consolas, monospace; font-size: 11px; }
-    #selftest-results .row-line { padding: 2px 0; word-break: break-word; }
-    #selftest-results .ok { color: #86efac; }
-    #selftest-results .warn { color: #fbbf24; }
-    #selftest-results .bad { color: #fca5a5; }
-    #selftest-results .pv { color: #999; }
-    label { display: block; margin: 6px 0; }
-    input[type='number'] { background: #2d2d2d; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 3px 6px; }
-  </style>
+<meta charset="utf-8">
+<title>AI Continuity</title>
+<link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <h2>AI-Continuity Relay — settings</h2>
-  <div class="hint">
-    Selectors are CSS selectors used to find the chat input, send
-    button, and last assistant message on each site. If a site UI
-    changes, inspect the element in DevTools, copy a selector, paste
-    it here, and save. No rebuild needed.
-  </div>
-
-  <div class="row">
-    <label><input type="checkbox" id="overlay-devin"> Show overlay on Devin</label>
-    <label><input type="checkbox" id="overlay-deepseek"> Show overlay on DeepSeek</label>
-    <label><input type="checkbox" id="overlay-gemini"> Show overlay on Gemini</label>
-  </div>
-
-  <h2>Devin (app.devin.ai)</h2>
-  <textarea id="sel-devin" rows="10"></textarea>
-  <div class="row">
-    <button class="secondary" data-reset="devin">Reset Devin defaults</button>
-  </div>
-
-  <h2>DeepSeek (chat.deepseek.com)</h2>
-  <textarea id="sel-deepseek" rows="10"></textarea>
-  <div class="row">
-    <button class="secondary" data-reset="deepseek">Reset DeepSeek defaults</button>
-  </div>
-
-  <h2>Gemini (gemini.google.com)</h2>
-  <textarea id="sel-gemini" rows="10"></textarea>
-  <div class="row">
-    <button class="secondary" data-reset="gemini">Reset Gemini defaults</button>
-  </div>
-
-  <h2>Selector self-test</h2>
-  <div class="hint">
-    Tests the selectors for whichever supported site is in the
-    <b>currently active tab</b>. Read-only — never sends or pastes.
-    Fix red/amber rows in the JSON editors above, then re-test.
-  </div>
-  <div class="row">
-    <button id="test-selectors">Test selectors</button>
-  </div>
-  <div id="selftest-results"></div>
-
-  <h2>Auto-bounce</h2>
-  <div class="hint">
-    One press sends the last assistant message to the picked target,
-    waits for the reply, sends it back, and repeats — hands-off.
-    Each round is a there-and-back pair (2 sends per round).
-  </div>
-  <label>Rounds (1–10, default 3): <input type="number" id="ab-rounds" min="1" max="10" style="width:60px"></label>
-  <label>Delay after each response, ms: <input type="number" id="ab-delay" min="0" max="60000" style="width:80px"></label>
-  <label>Streaming timeout, ms: <input type="number" id="ab-timeout" min="5000" max="300000" style="width:90px"></label>
-
-  <div class="row">
-    <button id="save">Save</button>
-    <button class="secondary" id="reset-all">Reset all to defaults</button>
-  </div>
-  <div id="status"></div>
-
-  <script src="popup.js"></script>
-</body>
-</html>
+<header>
+  <svg class="mark" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#007563"/><path d="M8 16h22l-6-6M32 24H10l6 6" fill="none" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  <strong>AI Continuity</strong>
+  <button id="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>Settings</button>
+</header>
+<main id="home">
+  <h1 id="headline">Open a chat</h1>
+  <p id="hint">Choose a chat to start.</p>
+  <section id="source" hidden>
+    <div class="line"><span id="from"></span><button id="refresh" title="Refresh reply" aria-label="Refresh reply"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button></div>
+    <div id="preview"></div>
+  </section>
+  <h2 id="to" hidden>Send to</h2>
+  <div id="chats"></div>
+  <button class="primary" id="send" disabled hidden><span></span><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+  <p id="notice" role="status"></p>
+</main>
+<main id="options" hidden>
+  <h1>Settings</h1>
+  <h2>Show the shortcut in chats</h2>
+  <div id="switches"></div>
+  <h2>Automatic replies</h2>
+  <label class="line">Rounds per conversation <input type="number" id="ab-rounds" min="1" max="10" required></label>
+  <p id="roundHint"></p>
+  <details>
+    <summary>Advanced settings</summary>
+    <label class="line">Pause between sends (seconds)<input type="number" id="ab-delay" min="0" max="60" step="0.001" required></label>
+    <label class="line">Wait for a reply (seconds)<input type="number" id="ab-timeout" min="5" max="300" step="0.001" required></label>
+    <h2>Chat troubleshooting</h2>
+    <button id="test-selectors">Check this tab</button>
+    <div id="selftest-results" role="status"></div>
+    <details>
+      <summary>Edit site selectors</summary>
+      <p>Only change these rules if a chat site has changed its layout. Save before testing.</p>
+      <div id="editors"></div>
+    </details>
+    <button id="reset-all">Restore default settings</button>
+  </details>
+  <footer><button class="primary" id="save">Save settings</button><p id="status" role="status"></p></footer>
+</main>
+<script src="popup.js"></script>
+</body></html>

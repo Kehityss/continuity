@@ -1,0 +1,357 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Automation;
+using System.Windows.Forms;
+using E = System.Windows.Automation.AutomationElement;
+using C = System.Windows.Automation.ControlType;
+
+internal sealed class Pair {
+    public string Left = "DeepSeek", Right = "Devin";
+    public void Follow(string next) {
+        if (next == null || next == Left) return;
+        if (next == Right) Right = Left;
+        Left = next;
+    }
+}
+
+internal static class Bridge {
+    public static readonly string[] Names = {"DeepSeek","Gemini","ChatGPT","Antigravity","Devin"};
+    public static readonly string Local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    public static readonly string Chrome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        @"Google\Chrome\Application\chrome.exe");
+    public static string DesktopPath(string name) {
+        return Path.Combine(Local, "Programs", name, name + ".exe");
+    }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd,out int pid);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd,int mode);
+    [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
+
+    static int Pid(IntPtr hwnd) { int pid; GetWindowThreadProcessId(hwnd,out pid); return pid; }
+    public static bool Web(string name) {return name=="DeepSeek" || name=="Gemini";}
+    static string Site(string address) {
+        if (String.IsNullOrWhiteSpace(address)) return null;
+        Uri u;
+        if (!Uri.TryCreate(address.Contains("://") ? address : "https://"+address, UriKind.Absolute, out u)
+            || u.Scheme!="https" || !u.IsDefaultPort || u.UserInfo!="") return null;
+        if (u.Host=="chat.deepseek.com") return "DeepSeek";
+        if (u.Host=="gemini.google.com") return "Gemini";
+        return null;
+    }
+    static string Program(IntPtr hwnd) {
+        if (hwnd==IntPtr.Zero) return null;
+        using(var p=Process.GetProcessById(Pid(hwnd))) {
+            string n=p.ProcessName;
+            if (!new[]{"chrome","Devin","Antigravity","ChatGPT"}.Contains(n,StringComparer.OrdinalIgnoreCase)) return null;
+            string path=p.MainModule.FileName;
+            if (String.Equals(path,Chrome,StringComparison.OrdinalIgnoreCase)) return "chrome";
+            if (n=="ChatGPT" && path.IndexOf(@"\WindowsApps\OpenAI.",StringComparison.OrdinalIgnoreCase)>=0) return "ChatGPT";
+            foreach(string name in new[]{"Devin","Antigravity"})
+                if (String.Equals(path,DesktopPath(name),StringComparison.OrdinalIgnoreCase)) return name;
+        }
+        return null;
+    }
+    static Condition Type(C type){ return new PropertyCondition(E.ControlTypeProperty,type); }
+    static E[] Find(E root,Condition filter) {
+        if(root==null) return new E[0];
+        return root.FindAll(TreeScope.Descendants,filter).Cast<E>().ToArray();
+    }
+    static string Value(E el) {
+        object pat;
+        if(el!=null && el.TryGetCurrentPattern(ValuePattern.Pattern,out pat))
+            return ((ValuePattern)pat).Current.Value;
+        if(el!=null && el.TryGetCurrentPattern(TextPattern.Pattern,out pat))
+            return ((TextPattern)pat).DocumentRange.GetText(-1);
+        return null;
+    }
+    // Follow Chrome's own address field. Do not read page text while tracking tabs.
+    static readonly Dictionary<IntPtr,E> address = new Dictionary<IntPtr,E>();
+    static E Address(IntPtr hwnd) {
+        lock(address) {
+            E a;
+            if(address.TryGetValue(hwnd,out a)) {
+                try {if(a.Current.ProcessId==Pid(hwnd)) return a;} catch {}
+                address.Remove(hwnd);
+            }
+            a=E.FromHandle(hwnd).FindFirst(TreeScope.Descendants,
+                new PropertyCondition(E.ClassNameProperty,"OmniboxViewViews"));
+            if(a!=null) address[hwnd]=a;
+            return a;
+        }
+    }
+    public static string Identify(IntPtr hwnd) {
+        try {
+            string program=Program(hwnd);
+            if(program!="chrome") return program;
+            E a=Address(hwnd);
+            return a==null || a.Current.HasKeyboardFocus ? null : Site(Value(a));
+        } catch { return null; }
+    }
+    static E Root(IntPtr hwnd,string site) {
+        if(Identify(hwnd)!=site) return null;
+        E root=E.FromHandle(hwnd);
+        if(!Web(site)) return root;
+        return Find(root,Type(C.Document)).FirstOrDefault(d=>Site(Value(d))==site);
+    }
+    static E Editor(E root,string site) {
+        var edits=Find(root,Type(C.Edit)).Where(el=>{
+            string cls=el.Current.ClassName ?? "";
+            if(el.Current.IsOffscreen || !el.Current.IsEnabled || !el.Current.IsKeyboardFocusable) return false;
+            switch(site){
+                case "ChatGPT": return cls.Contains("ProseMirror");
+                case "Devin": return cls.Contains("data-slate-placeholder") || cls.Contains("slate-editor");
+                case "Antigravity": return Regex.IsMatch(cls,"lexical|ProseMirror|chat-input|input-editor|tiptap",RegexOptions.IgnoreCase);
+                case "Gemini": return cls.Contains("ql-editor") || cls.Contains("rich-textarea");
+                case "DeepSeek": return el.Current.AutomationId=="chat-input" || cls.Contains("ds-scroll-area");
+            }
+            return false;
+        }).Take(2).ToArray();
+        return edits.Length==1 ? edits[0] : null;
+    }
+    static E[] Actions(E root) {
+        string[] names={"Copy","Copy response","Copy answer","Copy message","Read aloud","Good response","Edit message","Copy last response","Copy prompt","Stop","Stop generating"};
+        return Find(root,new AndCondition(Type(C.Button),new OrCondition(names.Select(n=>
+            (Condition)new PropertyCondition(E.NameProperty,n,PropertyConditionFlags.IgnoreCase)).ToArray())));
+    }
+    static E ReplyButton(E root,string site) {
+        var buttons=Actions(root);
+        if(buttons.Any(b=>Regex.IsMatch(b.Current.Name,"^Stop( generating)?$",RegexOptions.IgnoreCase) && !b.Current.IsOffscreen))
+            return null;
+        if(site=="Devin" || site=="ChatGPT") {
+            string marker=site=="Devin"?"Good response":"Read aloud";
+            int end=Array.FindLastIndex(buttons,b=>b.Current.Name==marker);
+            if(end>0 && buttons[end-1].Current.Name=="Copy") return buttons[end-1];
+        }
+        if(site=="Gemini") {
+            // Gemini labels prompt and code copies separately. The response
+            // action is the plain Copy button following the feedback buttons.
+            int end=Array.FindLastIndex(buttons,b=>b.Current.Name=="Good response");
+            if(end>=0 && end+1<buttons.Length && buttons[end+1].Current.Name=="Copy")
+                return buttons[end+1];
+        }
+        return buttons.LastOrDefault(b=>Regex.IsMatch(b.Current.Name,"^Copy (response|answer|last response)$",RegexOptions.IgnoreCase));
+    }
+    // DeepSeek exposes the answer body as a message group with a row of actions.
+    static E DeepSeekAnswer(E doc) {
+        var walker=TreeWalker.ControlViewWalker;
+        foreach(var el in Find(doc,Type(C.Group)).Reverse()) {
+            if(!Regex.IsMatch(el.Current.ClassName??"",@"\bds-message\b")) continue;
+            var sibling=walker.GetNextSibling(el);
+            int count=0;
+            while(sibling!=null && sibling.Current.ControlType==C.Button &&
+                  sibling.Current.ClassName.Contains("ds-button")) {
+                count++; sibling=walker.GetNextSibling(sibling);
+            }
+            if(count>=3) return el;
+        }
+        return null;
+    }
+    internal static void Guard(string text) {
+        if(String.IsNullOrWhiteSpace(text)) throw new Exception("No message found.");
+        if(text.IndexOf('\0')>=0) throw new Exception("Unsupported text. Nothing shared.");
+        if(Regex.IsMatch(text,@"(?i)-----BEGIN [^-\r\n]*PRIVATE KEY|(?:password|secret|token|api[_ -]?key)\s*[:=]\s*\S+|bearer\s+\S+|(?:sk-|ghp_|github_pat_|AIza|nvapi-)[\w-]{10,}"))
+            throw new Exception("Possible credential. Nothing shared.");
+    }
+    static readonly RecentCopy recent=new RecentCopy();
+    static readonly Stopwatch uptime=Stopwatch.StartNew();
+    public static void IgnoreClipboard(){recent.Forget(GetClipboardSequenceNumber());}
+    static uint exportStamp;
+    public static bool CanExport() {return exportStamp!=0 && GetClipboardSequenceNumber()==exportStamp;}
+    public static void Export(string path) {
+        if(!CanExport()) throw new Exception("Clipboard changed. Nothing saved.");
+        var message=ReadClipboard(exportStamp);
+        Guard(message);
+        using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+        using(var writer=new StreamWriter(file,new System.Text.UTF8Encoding(false))) writer.Write(message);
+        exportStamp=0;
+    }
+    public static bool ObserveClipboard(IntPtr hwnd,string site) {
+        uint sequence=GetClipboardSequenceNumber();
+        recent.Observe(sequence,hwnd,site,site!=null && Pid(GetClipboardOwner())==Pid(hwnd),uptime.ElapsedMilliseconds);
+        return recent.Ready(sequence,hwnd,site,uptime.ElapsedMilliseconds);
+    }
+    static string ReadClipboard(uint expected) {
+        if(expected!=GetClipboardSequenceNumber() || !Clipboard.ContainsText())
+            throw new Exception("Copy plain text and try again.");
+        string text=Clipboard.GetText(TextDataFormat.UnicodeText);
+        if(expected!=GetClipboardSequenceNumber() || String.IsNullOrWhiteSpace(text))
+            throw new Exception("Clipboard changed. Copy again.");
+        return text;
+    }
+    static string SelectedText(E root) {
+        // Only ask for non-collapsed selections in this application's document.
+        var focused=E.FocusedElement;
+        var elements=new List<E>();
+        var cursor=focused;
+        for(int i=0;cursor!=null && i<40;i++){
+            if(cursor.Current.IsPassword) throw new Exception("Protected input. Nothing shared.");
+            if(cursor.Current.ControlType==C.Edit || cursor.Current.ControlType==C.Document)
+                elements.Add(cursor);
+            if(E.Equals(cursor,root)) break;
+            cursor=TreeWalker.ControlViewWalker.GetParent(cursor);
+        }
+        if(cursor==null || !E.Equals(cursor,root)) elements.Clear();
+        if(root.Current.ControlType==C.Document) elements.Add(root);
+        else elements.AddRange(Find(root,Type(C.Document)).Where(d=>!d.Current.IsOffscreen));
+        foreach(E el in elements.Distinct()){
+            object p;
+            if(!el.TryGetCurrentPattern(TextPattern.Pattern,out p)) continue;
+            var pattern=(TextPattern)p;
+            if(pattern.SupportedTextSelection==SupportedTextSelection.None) continue;
+            var ranges=pattern.GetSelection();
+            if(ranges==null) continue;
+            var parts=ranges.Where(r=>r.CompareEndpoints(
+                System.Windows.Automation.Text.TextPatternRangeEndpoint.Start,r,
+                System.Windows.Automation.Text.TextPatternRangeEndpoint.End)!=0)
+                .Select(r=>r.GetText(-1)).ToArray();
+            if(parts.Length>0) {
+                string result=String.Join(Environment.NewLine,parts);
+                if(String.IsNullOrWhiteSpace(result)) throw new Exception("Select some text first.");
+                return result;
+            }
+        }
+        return null;
+    }
+    // Called only on an explicit Send. Clipboard mode also accepts external copies.
+    public static async Task<string> Capture(IntPtr source,string site,string mode,Action<string> status) {
+        E root=Root(source,site);
+        if(root==null) throw new Exception("Open the source chat again.");
+        uint sequence=GetClipboardSequenceNumber();
+        var fresh=ObserveClipboard(source,site);
+        if(sequence!=GetClipboardSequenceNumber()) throw new Exception("Clipboard changed. Try again.");
+        string input=await Transfer.Choose(mode,()=>SelectedText(root),
+            ()=>mode=="Clipboard" || fresh ? ReadClipboard(sequence) : null,
+            ()=>Value(Editor(root,site)),()=>CaptureReply(root,source,site),status);
+        return input;
+    }
+    static async Task<string> CaptureReply(E root,IntPtr source,string site) {
+        string reply="";
+        if(site=="DeepSeek"){
+            var block=DeepSeekAnswer(root);
+            object pattern;
+            if(block!=null && root.TryGetCurrentPattern(TextPattern.Pattern,out pattern))
+                reply=((TextPattern)pattern).RangeFromChild(block).GetText(-1);
+        }
+        if(reply==""){
+            var copy=ReplyButton(root,site);
+            if(copy==null || GetForegroundWindow()!=source || Identify(source)!=site)
+                throw new Exception("No finished reply detected. Try Prompt.");
+            uint before=GetClipboardSequenceNumber();
+            ((InvokePattern)copy.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+            for(int i=0;i<25 && before==GetClipboardSequenceNumber();i++) await Task.Delay(40);
+            if(before==GetClipboardSequenceNumber() || Pid(GetClipboardOwner())!=Pid(source))
+                throw new Exception("Could not confirm the copied reply.");
+            reply=ReadClipboard(GetClipboardSequenceNumber());
+        }
+        Guard(reply);
+        return reply;
+    }
+    static IEnumerable<IntPtr> Windows(string name) {
+        foreach(var p in Process.GetProcessesByName(name)) {
+            IntPtr hwnd=IntPtr.Zero;
+            using(p) {try { hwnd=p.MainWindowHandle; } catch {}}
+            if(hwnd!=IntPtr.Zero && Program(hwnd)==name) yield return hwnd;
+        }
+    }
+    static E BrowserTab(IntPtr hwnd,string name,bool requireUnique=false) {
+        E strip=E.FromHandle(hwnd).FindFirst(TreeScope.Descendants,
+            new AndCondition(Type(C.Tab),new PropertyCondition(E.ClassNameProperty,"TabContainer")));
+        var matches=Find(strip,Type(C.TabItem)).Where(t=>
+            Regex.IsMatch(t.Current.Name,@"\b"+name+@"\b",RegexOptions.IgnoreCase)).ToArray();
+        if(requireUnique && matches.Length>1) throw new Exception("Keep one "+name+" tab open.");
+        return matches.FirstOrDefault();
+    }
+    public static void Activate(string site) {
+        if(Web(site)) {
+            foreach(IntPtr hwnd in Windows("chrome")) {
+                var tab=BrowserTab(hwnd,site,true);
+                if(tab==null && Identify(hwnd)!=site) continue;
+                if(IsIconic(hwnd)) ShowWindow(hwnd,9);
+                SetForegroundWindow(hwnd);
+                if(tab!=null) ((SelectionItemPattern)tab.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+                return;
+            }
+            Process.Start(Chrome,site=="Gemini"?"https://gemini.google.com/app":"https://chat.deepseek.com/");
+        } else {
+            var hwnd=Windows(site).FirstOrDefault();
+            if(hwnd!=IntPtr.Zero) {
+                if(IsIconic(hwnd)) ShowWindow(hwnd,9);
+                SetForegroundWindow(hwnd);
+            } else if(site=="ChatGPT") Process.Start("explorer.exe",@"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App");
+            else Process.Start(DesktopPath(site));
+        }
+    }
+    static bool StillFocused(IntPtr hwnd,string site,E editor,uint stamp){
+        return stamp==GetClipboardSequenceNumber() && GetForegroundWindow()==hwnd &&
+            Control.ModifierKeys==Keys.None && Identify(hwnd)==site &&
+            editor.Current.IsEnabled && !editor.Current.IsOffscreen &&
+            editor.Current.HasKeyboardFocus && GetForegroundWindow()==hwnd;
+    }
+    public static async Task<string> Deliver(string site,string text,Action<string> status) {
+        Guard(text);
+        exportStamp=0;
+        Clipboard.SetText(text);
+        uint stamp=GetClipboardSequenceNumber();
+        if(ReadClipboard(stamp)!=text) return "Clipboard changed. Not sent.";
+        Activate(site);
+        for(int attempt=0;attempt<18;attempt++) {
+            await Task.Delay(attempt<3?100:250);
+            var hwnd=GetForegroundWindow();
+            if(Identify(hwnd)!=site) continue;
+            E editor=Editor(Root(hwnd,site),site);
+            if(editor==null) continue;
+            var current=Value(editor);
+            if(current==null) break;
+            if(current!="") return "Draft kept. Not sent. Message copied.";
+            if(GetForegroundWindow()!=hwnd || Identify(hwnd)!=site) break;
+            editor.SetFocus();
+            await Task.Delay(100);
+            string outcome=await Transfer.Submit(site,text,()=>StillFocused(hwnd,site,editor,stamp),
+                ()=>Value(editor),()=>SendKeys.SendWait("^v"),
+                ()=>SendKeys.SendWait("{ENTER}"),Task.Delay,status);
+            if(outcome==Transfer.Incomplete) exportStamp=stamp;
+            return outcome;
+        }
+        return "Chat unavailable. Not sent. Text copied.";
+    }
+    public static string Diagnose() {
+        var rows=new List<string>();
+        foreach(string p in new[]{"chrome","ChatGPT","Devin","Antigravity"}) {
+            foreach(var hwnd in Windows(p)) {
+                string site=Identify(hwnd);
+                if(p=="chrome") foreach(string web in Names.Where(Web))
+                    rows.Add(web+" tab="+(BrowserTab(hwnd,web)!=null));
+                if(site==null) continue;
+                E root=Root(hwnd,site);
+                rows.Add(site+" composer="+(Editor(root,site)!=null)+" answerControl="+
+                    (ReplyButton(root,site)!=null || (site=="DeepSeek" && DeepSeekAnswer(root)!=null)));
+            }
+        }
+        return String.Join(Environment.NewLine,rows);
+    }
+    public static void Test() {
+        foreach(string x in Names) foreach(string y in Names.Where(n=>n!=x)) {
+            var pair=new Pair{Left=x,Right=y};
+            pair.Follow(null); pair.Follow(x);
+            if(pair.Left!=x || pair.Right!=y) throw new Exception("Failed stable pair");
+            pair.Follow(y); if(pair.Left!=y || pair.Right!=x) throw new Exception("Failed switch");
+            pair.Follow(x); if(pair.Left!=x || pair.Right!=y) throw new Exception("Failed reverse");
+        }
+        if(Site("chat.deepseek.com/a")!="DeepSeek" || Site("https://gemini.google.com/app")!="Gemini" ||
+           Site("https://gemini.google.com.example.org")== "Gemini" || Site("http://chat.deepseek.com")!=null)
+            throw new Exception("Origin check");
+        bool blocked=false;
+        try {Guard("api_key=example");} catch {blocked=true;}
+        if(!blocked) throw new Exception("Credential check");
+    }
+}

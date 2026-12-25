@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "AI-Continuity Relay",
-  "version": "0.3.1",
-  "description": "One-press relay between a Devin chat tab and a DeepSeek chat tab.",
+  "version": "0.4.2",
+  "icons": {"16":"icon16.png","32":"icon32.png","128":"icon128.png"},
+  "description": "Preview and send a reply between Devin, DeepSeek and Gemini chats.",
   "permissions": ["tabs", "scripting", "storage", "alarms"],
   "host_permissions": [
     "https://*.devin.ai/*",
@@ -44,6 +45,6 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "AI-Continuity Relay settings"
+    "default_title": "AI Continuity · Share a reply"
   }
 }

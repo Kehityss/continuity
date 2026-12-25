@@ -5,7 +5,6 @@
   const SITE = window.AICONT_SITE; // 'devin' | 'deepseek' | 'gemini'
   const SITES = ['devin', 'deepseek', 'gemini'];
   const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini' };
-  const MAX_CHARS = 50000;
   const SEND_WAIT_MS = 2000;
   const PASTE_SETTLE_MS = 100;
   const EXEC_FALLBACK_MS = 500;
@@ -20,11 +19,53 @@
   let selectEl = null;
   let targets = []; // [{site, count}] — other sites with open tabs
   let bounceActive = false;
+  let sending = false;
+  let preview = null;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const norm = (s) => (s || '').replace(/\s+/g, '');
 
   // ---------- settings ----------
+
+  // Chrome can leave the old DOM and its listeners alive after an update.
+  // A context can also disappear between an async read and its write.
+  function connected() {
+    try { return Boolean(chrome.runtime.id); }
+    catch { return false; }
+  }
+
+  function showDisconnected() {
+    if (!overlayEl) return;
+    btnEl.disabled = bounceBtnEl.disabled = selectEl.disabled = true;
+    overlayEl.classList.remove('aicont-running', 'aicont-ok');
+    overlayEl.classList.add('aicont-error');
+    statusEl.textContent = 'Extension updated. Refresh this tab to reconnect.';
+  }
+
+  async function savePreference(key, value, perSite = false) {
+    try {
+      if (!connected()) return showDisconnected();
+      if (perSite) {
+        const stored = await chrome.storage.local.get(key);
+        if (!connected()) return showDisconnected();
+        value = {...stored[key], [SITE]:value};
+      }
+      await chrome.storage.local.set({[key]:value});
+    } catch {
+      if (!connected()) showDisconnected();
+      else if (statusEl) statusEl.textContent = 'Could not save this preference.';
+    }
+  }
+
+  async function notifyBackground(message) {
+    try {
+      if (!connected()) return showDisconnected();
+      await chrome.runtime.sendMessage(message);
+    } catch {
+      if (!connected()) showDisconnected();
+      else if (statusEl) statusEl.textContent = 'Check the other chat. Relay unavailable.';
+    }
+  }
 
   async function fetchDefaults() {
     try {
@@ -70,7 +111,7 @@
   function queryAllSafe(root, sel) {
     if (!sel) return [];
     try {
-      return Array.from(root.querySelectorAll(sel));
+      return Array.from(root.querySelectorAll(sel)).filter(el => !overlayEl?.contains(el));
     } catch (e) {
       // One bad selector in a comma list kills the whole query;
       // retry each part separately.
@@ -80,7 +121,7 @@
           out.push(...root.querySelectorAll(part.trim()));
         } catch (e2) { /* skip bad part */ }
       }
-      return out;
+      return out.filter(el => !overlayEl?.contains(el));
     }
   }
 
@@ -125,14 +166,8 @@
       for (const n of queryAllSafe(clone, ns)) n.remove();
     }
 
-    let text = clone.textContent || '';
-    text = text.replace(/[\u200B-\u200D\uFEFF\u2060]/g, ''); // zero-width chars
-    text = text.replace(/\n{3,}/g, '\n\n');
-    text = text.trim();
-    if (text.length > MAX_CHARS) {
-      text = text.slice(0, MAX_CHARS) + '\n…[truncated at 50000 chars]';
-    }
-    return text;
+    const text = clone.textContent || '';
+    return text.trim() ? text : '';
   }
 
   // ---------- paste + send (target side) ----------
@@ -153,6 +188,11 @@
     if (!input) {
       return { ok: false, error: `input_box not found (${spec.input_box})` };
     }
+    const draft = input.isContentEditable ? input.textContent : input.value;
+    if (norm(draft)) return {ok: false, error: 'unsent_draft'};
+    const lines = value => String(value).replace(/\r\n?/g, '\n');
+    const matches = () => input.isConnected &&
+      lines(input.isContentEditable ? input.textContent : input.value) === lines(text);
     const sendBtn = queryFirstSafe(spec.send_button);
     if (!sendBtn) {
       return { ok: false, error: `send_button not found (${spec.send_button})` };
@@ -185,6 +225,7 @@
         Date.now() - started >= EXEC_FALLBACK_MS
       ) {
         execTried = true;
+        if (!matches()) return {ok:false, error:'paste_changed'};
         try {
           input.focus();
           input.textContent = '';
@@ -200,6 +241,8 @@
     if (!isEnabled(btn)) {
       return { ok: false, error: 'send_button_disabled' };
     }
+    if (!matches() || !btn.isConnected) return {ok:false, error:'paste_changed'};
+    if (!connected()) return {ok:false, error:'disconnected'};
     btn.click();
     return { ok: true };
   }
@@ -309,6 +352,7 @@
   // ---------- target discovery ----------
 
   async function refreshTargets() {
+    if (!connected()) return showDisconnected();
     try {
       const res = await chrome.runtime.sendMessage({
         type: 'aicont-targets',
@@ -318,6 +362,7 @@
     } catch (e) {
       targets = [];
     }
+    if (!connected()) return showDisconnected();
     renderTargetPicker();
   }
 
@@ -325,6 +370,7 @@
     if (!selectEl) return;
     const prev = selectEl.value;
     selectEl.innerHTML = '';
+    if (!targets.length) selectEl.add(new Option('No other chat', ''));
     for (const t of targets) {
       const opt = document.createElement('option');
       opt.value = t.site;
@@ -337,6 +383,8 @@
         ? settings.lastTarget
         : targets.length ? targets[0].site : '');
     if (wanted) selectEl.value = wanted;
+    if (!targets.length) setStatus('Open another chat from the extension.');
+    else if (!prev && !bounceActive) setStatus('Shares only the latest reply.');
     updateControls();
   }
 
@@ -346,34 +394,14 @@
 
   function updateControls() {
     if (!btnEl) return;
+    if (!connected()) return showDisconnected();
     const t = currentTarget();
-    const noTarget = !targets.length;
-    if (bounceActive) {
-      btnEl.disabled = true;
-      btnEl.textContent = 'Send ➜';
-      if (selectEl) selectEl.disabled = true;
-      if (bounceBtnEl) {
-        bounceBtnEl.disabled = false;
-        bounceBtnEl.textContent = 'Stop ■';
-      }
-      return;
-    }
-    if (selectEl) selectEl.disabled = false;
-    if (noTarget) {
-      btnEl.disabled = true;
-      btnEl.textContent = 'Send ➜';
-      if (bounceBtnEl) {
-        bounceBtnEl.disabled = true;
-        bounceBtnEl.textContent = 'Auto-bounce ▶';
-      }
-    } else {
-      btnEl.disabled = false;
-      btnEl.textContent = `Send to ${LABEL[t] || t} ➜`;
-      if (bounceBtnEl) {
-        bounceBtnEl.disabled = false;
-        bounceBtnEl.textContent = 'Auto-bounce ▶';
-      }
-    }
+    btnEl.disabled = selectEl.disabled = !t || bounceActive || sending;
+    btnEl.textContent = sending ? 'Sending…' : 'Send →';
+    bounceBtnEl.disabled = !bounceActive && (!t || sending);
+    bounceBtnEl.textContent = bounceActive ? 'Stop' : 'Auto';
+    overlayEl.classList.toggle('aicont-running', bounceActive);
+    if (bounceActive) overlayEl.classList.remove('aicont-mini');
   }
 
   function setBounceActive(on) {
@@ -385,7 +413,7 @@
 
   function setStatus(line, kind) {
     if (!statusEl || !overlayEl || !overlayEl.isConnected) return;
-    statusEl.textContent = line;
+    statusEl.textContent = kind === 'error' ? friendlyError(line) : line;
     overlayEl.classList.remove('aicont-error', 'aicont-ok');
     if (kind === 'error') overlayEl.classList.add('aicont-error');
     if (kind === 'ok') overlayEl.classList.add('aicont-ok');
@@ -400,20 +428,30 @@
 
     const grip = document.createElement('div');
     grip.className = 'aicont-grip';
-    grip.textContent = '⋮⋮';
-    grip.title = 'drag';
+    grip.textContent = '⠿  AI Continuity';
+    grip.title = 'Drag to move';
+    const minimize = document.createElement('button');
+    minimize.textContent = '−';
+    minimize.className = 'aicont-hide';
+    minimize.title = 'Minimize';
+    minimize.onclick = () => {
+      const mini = overlayEl.classList.toggle('aicont-mini');
+      minimize.textContent = mini ? '+' : '−';
+      minimize.title = mini ? 'Expand' : 'Minimize';
+    };
 
     const hide = document.createElement('button');
     hide.className = 'aicont-hide';
     hide.textContent = '×';
-    hide.title = 'hide overlay (re-enable in extension popup)';
+    hide.title = 'Hide shortcut. Restore it in Settings.';
 
     const mid = document.createElement('div');
     mid.className = 'aicont-mid';
 
     selectEl = document.createElement('select');
     selectEl.className = 'aicont-target';
-    selectEl.title = 'relay target';
+    selectEl.title = 'Destination';
+    selectEl.setAttribute('aria-label', 'Destination');
     selectEl.addEventListener('change', updateControls);
 
     btnEl = document.createElement('button');
@@ -423,7 +461,7 @@
     bounceBtnEl = document.createElement('button');
     bounceBtnEl.className = 'aicont-bounce-btn';
     bounceBtnEl.textContent = 'Auto-bounce ▶';
-    bounceBtnEl.title = 'relay back and forth N rounds (set in popup)';
+    bounceBtnEl.title = 'Exchange replies automatically';
 
     mid.appendChild(selectEl);
     mid.appendChild(btnEl);
@@ -431,8 +469,10 @@
 
     statusEl = document.createElement('div');
     statusEl.className = 'aicont-status';
+    statusEl.setAttribute('role','status');
 
     top.appendChild(grip);
+    top.appendChild(minimize);
     top.appendChild(hide);
     overlayEl.appendChild(top);
     overlayEl.appendChild(mid);
@@ -444,8 +484,8 @@
     if (pos) {
       overlayEl.style.right = 'auto';
       overlayEl.style.bottom = 'auto';
-      overlayEl.style.left = pos.left + 'px';
-      overlayEl.style.top = pos.top + 'px';
+      overlayEl.style.left = Math.max(0, Math.min(pos.left, innerWidth - overlayEl.offsetWidth)) + 'px';
+      overlayEl.style.top = Math.max(0, Math.min(pos.top, innerHeight - overlayEl.offsetHeight)) + 'px';
     }
 
     // Drag via the grip only (the rest stays pointer-events:none).
@@ -453,41 +493,34 @@
       e.preventDefault();
       const startX = e.clientX;
       const startY = e.clientY;
-      const rect = overlayEl.getBoundingClientRect();
+      const panel = overlayEl;
+      const rect = panel.getBoundingClientRect();
       const offX = startX - rect.left;
       const offY = startY - rect.top;
       const move = (ev) => {
+        if (panel !== overlayEl) return;
         overlayEl.style.right = 'auto';
         overlayEl.style.bottom = 'auto';
-        overlayEl.style.left = Math.max(0, ev.clientX - offX) + 'px';
-        overlayEl.style.top = Math.max(0, ev.clientY - offY) + 'px';
+        overlayEl.style.left = Math.max(0, Math.min(innerWidth - rect.width, ev.clientX - offX)) + 'px';
+        overlayEl.style.top = Math.max(0, Math.min(innerHeight - rect.height, ev.clientY - offY)) + 'px';
       };
-      const up = () => {
+      const up = (event) => {
         document.removeEventListener('pointermove', move);
         document.removeEventListener('pointerup', up);
-        const r = overlayEl.getBoundingClientRect();
-        chrome.storage.local.get('aicont_pos', (stored) => {
-          const all = (stored && stored.aicont_pos) || {};
-          all[SITE] = { left: r.left, top: r.top };
-          chrome.storage.local.set({ aicont_pos: all });
-        });
+        document.removeEventListener('pointercancel', up);
+        if (panel !== overlayEl || event.type === 'pointercancel') return;
+        const r = panel.getBoundingClientRect();
+        void savePreference('aicont_pos', {left:r.left, top:r.top}, true);
       };
       document.addEventListener('pointermove', move);
       document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', up);
     });
 
     hide.addEventListener('click', () => {
-      overlayEl.remove();
-      overlayEl = null;
-      btnEl = null;
-      bounceBtnEl = null;
-      selectEl = null;
-      statusEl = null;
-      chrome.storage.local.get('aicont_overlay', (stored) => {
-        const all = (stored && stored.aicont_overlay) || {};
-        all[SITE] = false;
-        chrome.storage.local.set({ aicont_overlay: all });
-      });
+      settings.overlay[SITE] = false;
+      ensureOverlay();
+      void savePreference('aicont_overlay', false, true);
     });
 
     btnEl.addEventListener('click', onSendClick);
@@ -508,15 +541,48 @@
     }
     if (!overlayEl && document.documentElement) {
       buildOverlay();
-      refreshTargets().then(() => {
-        if (!targets.length) {
-          setStatus('no target tab open', 'error');
-        }
-      });
+      refreshTargets();
     }
   }
 
   // ---------- single-press flow ----------
+
+  function friendlyError(error) {
+    const line = String(error);
+    if (/unsent_draft/.test(line)) return 'The other chat has a draft. Save or clear it first.';
+    if (/paste_changed/.test(line)) return 'The pasted text changed. Nothing sent.';
+    if (/target_changed/.test(line)) return 'The other tab changed. Refresh the preview first.';
+    if (/empty.message/.test(line)) return 'Wait for a reply before sending.';
+    if (/not open|invalid_target/.test(line)) return 'Open the other chat and try again.';
+    if (/already running/.test(line)) return 'Stop the automatic exchange first.';
+    if (/disabled/.test(line)) return 'Check the other chat. Its send button is disabled.';
+    if (/not reachable|not found/.test(line)) return 'Reload the other chat and check that you are signed in.';
+    if (/stopped$/.test(line)) return 'Automatic replies stopped.';
+    return 'Check both chats before trying again.';
+  }
+
+  async function sendReply(target, text, targetTabId) {
+    if (sending || bounceActive || !text || target === SITE || !SITES.includes(target)) {
+      return {ok:false, message:'Wait for the current exchange to finish.'};
+    }
+    sending = true;
+    preview = null;
+    updateControls();
+    setStatus('Sending to ' + LABEL[target] + '…');
+    try {
+      const res = await chrome.runtime.sendMessage({type:'aicont-relay', site:SITE, target, text, targetTabId});
+      if (!res?.ok) throw Error(res?.error);
+      void savePreference('last_target_site', target);
+      setStatus('Sent to ' + LABEL[target], 'ok');
+      return {ok:true};
+    } catch (error) {
+      setStatus(error.message, 'error');
+      return {ok:false, message:friendlyError(error.message)};
+    } finally {
+      sending = false;
+      updateControls();
+    }
+  }
 
   async function onSendClick() {
     if (!btnEl || btnEl.disabled || bounceActive) return;
@@ -525,43 +591,16 @@
       setStatus('no target tab open', 'error');
       return;
     }
-    btnEl.disabled = true;
-    setStatus(`reading…`);
-    try {
-      const text = extractMessage();
-      if (!text) {
-        setStatus('error: empty message', 'error');
-        return;
-      }
-      setStatus(`sending to ${LABEL[target] || target}…`);
-      const res = await chrome.runtime.sendMessage({
-        type: 'aicont-relay',
-        site: SITE,
-        target: target,
-        text: text,
-      });
-      if (res && res.ok) {
-        chrome.storage.local.set({ last_target_site: target });
-        // Final status arrives via 'aicont-status' from background;
-        // show a fallback in case it doesn't.
-        setStatus(`sent ✓ — switched to ${LABEL[target] || target}`, 'ok');
-      } else {
-        setStatus('error: ' + ((res && res.error) || 'unknown'), 'error');
-      }
-    } catch (e) {
-      setStatus('error: ' + (e && e.message ? e.message : String(e)), 'error');
-    } finally {
-      refreshTargets(); // re-enable if a target exists
-    }
+    const text = extractMessage();
+    if (!text) return setStatus('empty_message', 'error');
+    await sendReply(target, text);
   }
 
   // ---------- auto-bounce ----------
 
   async function onBounceClick() {
     if (bounceActive) {
-      try { chrome.runtime.sendMessage({ type: 'aicont-bounce-stop' }); }
-      catch (e) { /* ignore */ }
-      return;
+      return notifyBackground({ type:'aicont-bounce-stop' });
     }
     const target = currentTarget();
     if (!target) {
@@ -573,7 +612,18 @@
       setStatus('error: empty message', 'error');
       return;
     }
-    setStatus(`starting auto-bounce…`);
+    let data;
+    try {
+      if (!connected()) return showDisconnected();
+      data = await chrome.storage.local.get('auto_bounce_rounds');
+      if (!connected()) return showDisconnected();
+    } catch {
+      if (!connected()) return showDisconnected();
+      return setStatus('Settings unavailable. Try again.');
+    }
+    const rounds = Math.min(10, Math.max(1, Number(data.auto_bounce_rounds) || 3));
+    if (!confirm(`Exchange up to ${rounds * 2} messages between ${LABEL[SITE]} and ${LABEL[target]}? Both chats will receive replies and may use your allowance. Press Esc to stop.`)) return;
+    setStatus('Starting automatic replies…');
     try {
       const res = await chrome.runtime.sendMessage({
         type: 'aicont-bounce',
@@ -582,7 +632,7 @@
         text: text,
       });
       if (res && res.ok) {
-        chrome.storage.local.set({ last_target_site: target });
+        void savePreference('last_target_site', target);
       } else {
         setStatus('error: ' + ((res && res.error) || 'unknown'), 'error');
       }
@@ -594,8 +644,7 @@
   // Escape aborts an in-flight bounce from this tab.
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && bounceActive) {
-      try { chrome.runtime.sendMessage({ type: 'aicont-bounce-stop' }); }
-      catch (err) { /* ignore */ }
+      void notifyBackground({ type:'aicont-bounce-stop' });
     }
   });
 
@@ -606,12 +655,10 @@
     const res = await pasteAndSend(msg.text || '');
     if (!res.ok) { sendResponse(res); return; }
     const meta = msg.meta || {};
-    try {
-      chrome.runtime.sendMessage({
+    void notifyBackground({
         type: 'aicont-bounce-progress',
         line: `Round ${meta.round}/${meta.rounds} — waiting for ${LABEL[SITE]} response…`,
-      });
-    } catch (e) { /* background may be gone */ }
+    });
     const w = await waitForStreamDone(baseline);
     if (!w.ok) { sendResponse(w); return; }
     const out = extractMessage();
@@ -623,6 +670,20 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'aicont-preview') {
+      const text = extractMessage();
+      preview = {text, revision:crypto.randomUUID()};
+      sendResponse({preview:text, revision:preview.revision});
+      return false;
+    }
+    if (msg.type === 'aicont-share') {
+      if (!preview || preview.revision !== msg.revision || preview.text !== extractMessage()) {
+        sendResponse({ok:false, message:'The reply changed. Refresh the preview first.'});
+        return false;
+      }
+      sendReply(msg.target, preview.text, msg.targetTabId).then(sendResponse);
+      return true;
+    }
     if (msg.type === 'aicont-paste') {
       pasteAndSend(msg.text || '')
         .then(sendResponse)
@@ -660,16 +721,25 @@
 
   // ---------- boot ----------
 
-  (async () => {
-    await loadSettings();
+  async function syncOverlay() {
+    try {
+      if (!connected()) return showDisconnected();
+      await loadSettings();
+      if (!connected()) return showDisconnected();
+    } catch {
+      if (!connected()) return showDisconnected();
+      return setStatus('Could not load settings. Refresh this tab.');
+    }
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', ensureOverlay);
     } else {
       ensureOverlay();
     }
-  })();
+  }
 
-  chrome.storage.onChanged.addListener(() => {
-    loadSettings().then(ensureOverlay);
+  void syncOverlay();
+  chrome.storage.onChanged.addListener(syncOverlay);
+  window.addEventListener('focus', () => {
+    if (overlayEl && !bounceActive && !sending) refreshTargets();
   });
 })();

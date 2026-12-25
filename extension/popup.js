@@ -1,160 +1,199 @@
 'use strict';
 
-const SITES = ['devin', 'deepseek', 'gemini'];
-const STORE_KEY = 'aicont_selectors';
-const OVERLAY_KEY = 'aicont_overlay';
-
-async function loadDefaults() {
-  const res = await fetch(chrome.runtime.getURL('selectors.json'));
-  return res.json();
-}
-
-function effectiveSelectors(defaults, saved) {
-  const out = {};
-  for (const site of SITES) {
-    out[site] = Object.assign({}, defaults[site] || {}, (saved || {})[site] || {});
-  }
-  return out;
-}
-
-function setStatus(msg, isErr) {
-  const el = document.getElementById('status');
-  el.textContent = msg;
-  el.classList.toggle('err', !!isErr);
-}
-
-const BOUNCE_KEYS = {
-  rounds: 'auto_bounce_rounds',
-  delay: 'auto_bounce_delay_ms',
-  timeout: 'streaming_timeout_ms',
+const $ = id => document.getElementById(id);
+const sites = {
+  devin: ['Devin', 'app.devin.ai', '#194990', '#e5efff', 'M4 5h11a6 6 0 0 1 6 6v4a5 5 0 0 1-5 5H8l-5 3V9a4 4 0 0 1 1-4Zm4 5v5h2v-5Zm6 0v5h2v-5Z'],
+  deepseek: ['DeepSeek', 'chat.deepseek.com', '#365ff2', '#edf1ff', 'M2 10q5-5 11 1 5 4 6-3l-3-3q4-1 5 2l3-1-2 5q-2 10-12 8Q3 18 2 10Zm3 1q3 6 10 5Q9 10 5 11Z'],
+  gemini: ['Gemini', 'gemini.google.com', '#7554dc', '#f1ecff', 'M12 0Q13 11 24 12Q13 13 12 24Q11 13 0 12Q11 11 12 0Z'],
 };
-const BOUNCE_DEFAULTS = { rounds: 3, delay: 1000, timeout: 60000 };
-
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, (c) =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])
-  );
+const keys = Object.keys(sites);
+const nameOf = site => sites[site][0];
+const siteOf = tab => keys.find(key => tab?.url?.startsWith('https://' + sites[key][1] + '/'));
+function badge(site) {
+  const [, , ink, bg, path] = sites[site];
+  return `<span aria-hidden="true" class="badge" style="--ink:${ink};--bg:${bg}"><svg viewBox="0 0 24 24"><path fill-rule="evenodd" d="${path}"/></svg></span>`;
 }
 
-async function init() {
-  const defaults = await loadDefaults();
-  const stored = await chrome.storage.local.get([
-    STORE_KEY, OVERLAY_KEY,
-    BOUNCE_KEYS.rounds, BOUNCE_KEYS.delay, BOUNCE_KEYS.timeout,
-  ]);
-  const effective = effectiveSelectors(defaults, stored[STORE_KEY]);
+function notice(text, error = false) {
+  $('notice').textContent = text;
+  $('notice').classList.toggle('err', error);
+}
 
-  for (const site of SITES) {
-    document.getElementById('sel-' + site).value =
-      JSON.stringify(effective[site], null, 2);
-    document.getElementById('overlay-' + site).checked =
-      (stored[OVERLAY_KEY] || {})[site] !== false;
+let pending = false;
+async function home() {
+  const [tab] = await chrome.tabs.query({active:true, currentWindow:true});
+  const from = siteOf(tab);
+  const tabs = await chrome.tabs.query({url: keys.map(k => 'https://' + sites[k][1] + '/*')});
+  const choices = keys.filter(k => k !== from);
+  const open = site => tabs.filter(t => siteOf(t) === site).sort((a,b) => b.lastAccessed - a.lastAccessed);
+  const {last_target_site:last} = await chrome.storage.local.get('last_target_site');
+  let selected = choices.find(k => k === last && open(k).length) || choices.find(k => open(k).length);
+  let reply;
+  $('headline').textContent = from ? 'Share a reply' : 'Open a chat';
+  $('hint').textContent = from ? 'Send the latest answer to another chat.' : 'Start with one assistant, then open a second chat to share replies between them.';
+  $('source').hidden = $('to').hidden = !from;
+  $('send').hidden = !from || !selected;
+  $('send').disabled = true;
+  if (from) {
+    $('from').innerHTML = badge(from) + nameOf(from) + ' · Latest reply';
+    try { reply = await chrome.tabs.sendMessage(tab.id, {type:'aicont-preview'}); }
+    catch { /* The tab may predate the extension installation. */ }
+    $('preview').textContent = !reply ? 'Reload this chat tab to connect it.' :
+      reply.preview || 'Wait for an answer, then press refresh.';
   }
-  document.getElementById('ab-rounds').value =
-    stored[BOUNCE_KEYS.rounds] ?? BOUNCE_DEFAULTS.rounds;
-  document.getElementById('ab-delay').value =
-    stored[BOUNCE_KEYS.delay] ?? BOUNCE_DEFAULTS.delay;
-  document.getElementById('ab-timeout').value =
-    stored[BOUNCE_KEYS.timeout] ?? BOUNCE_DEFAULTS.timeout;
-
-  document.getElementById('test-selectors').addEventListener('click', async () => {
-    const out = document.getElementById('selftest-results');
-    out.innerHTML = '<div class="row-line">testing…</div>';
-    let tab;
+  function choose(site) {
+    selected = site;
+    for (const row of $('chats').querySelectorAll('[aria-pressed]')) {
+      row.setAttribute('aria-pressed', String(row.dataset.site === selected));
+    }
+    $('send').querySelector('span').textContent = 'Send to ' + nameOf(site);
+    $('send').disabled = !reply?.preview || pending;
+    notice(open(site).length > 1 ? 'Uses the most recently active ' + nameOf(site) + ' tab.' :
+      'Sends one reply. Your chat history stays here.');
+  }
+  $('chats').replaceChildren();
+  for (const site of choices) {
+    const matches = open(site);
+    const pick = from && matches.length;
+    const row = document.createElement('button');
+    row.className = 'chat';
+    row.dataset.site = site;
+    const detail = !matches.length ? 'Open in a new tab' :
+      matches.length === 1 ? 'Tab open' : matches.length + ' tabs open';
+    row.innerHTML = badge(site) + '<span class="name">' + nameOf(site) + '<small>' + detail +
+      '</small></span>' + (pick ? '<span class="tick"></span>' :
+      '<span class="action">' + (matches.length ? 'Go to →' : 'Open ↗') + '</span>');
+    if (pick) row.setAttribute('aria-pressed', 'false');
+    row.onclick = async () => {
+      if (pending) return;
+      if (pick) return choose(site);
+      if (matches.length) {
+        await chrome.tabs.update(matches[0].id, {active:true});
+        await chrome.windows.update(matches[0].windowId, {focused:true});
+      } else {
+        await chrome.tabs.create({url:'https://' + sites[site][1] + '/'});
+      }
+    };
+    $('chats').append(row);
+  }
+  if (from && selected) choose(selected);
+  else notice(from ? 'Open a second chat, then return here.' : '');
+  $('send').onclick = async () => {
+    if (pending || !selected || !reply?.preview) return;
+    pending = true;
+    $('send').disabled = true;
+    notice('Sending…');
     try {
-      [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    } catch (e) {
-      out.innerHTML = '<div class="row-line bad">cannot query tabs</div>';
-      return;
+      const result = await chrome.tabs.sendMessage(tab.id, {
+        type:'aicont-share', target:selected, targetTabId:open(selected)[0].id, revision:reply.revision
+      });
+      notice(result?.ok ? 'Sent to ' + nameOf(selected) + '.' :
+        result?.message || 'Check both chats before trying again.', !result?.ok);
+    } catch {
+      notice('Check the other chat before trying again.', true);
+    } finally {
+      pending = false;
     }
-    if (!tab) {
-      out.innerHTML = '<div class="row-line bad">no active tab</div>';
-      return;
-    }
-    let res;
-    try {
-      res = await chrome.tabs.sendMessage(tab.id, { type: 'aicont-selftest' });
-    } catch (e) {
-      out.innerHTML =
-        '<div class="row-line bad">no relay content script on this tab ' +
-        '(open a Devin / DeepSeek / Gemini chat page)</div>';
-      return;
-    }
-    if (!res || res.error || !res.rows) {
-      out.innerHTML = `<div class="row-line bad">self-test failed: ${esc((res && res.error) || 'no response')}</div>`;
-      return;
-    }
-    const siteLabel = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini' }[res.site] || res.site;
-    let html = `<div class="row-line"><b>${esc(siteLabel)}</b> — ${res.rows.length} selectors</div>`;
-    for (const r of res.rows) {
-      let cls, sym;
-      if (r.error) { cls = 'bad'; sym = '✗'; }
-      else if (r.matches === 1) { cls = 'ok'; sym = '✓'; }
-      else { cls = 'warn'; sym = '⚠'; }
-      let line = `<div class="row-line ${cls}">${sym} ${esc(r.name)} — ${r.matches} match${r.matches === 1 ? '' : 'es'}`;
-      if (r.preview) line += ` <span class="pv">“${esc(r.preview)}”</span>`;
-      if (r.error) line += ` <span class="pv">(${esc(r.error)})</span>`;
-      line += '</div>';
-      html += line;
-    }
-    out.innerHTML = html;
-  });
+  };
+}
 
-  document.querySelectorAll('[data-reset]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const site = btn.getAttribute('data-reset');
-      document.getElementById('sel-' + site).value =
-        JSON.stringify(defaults[site] || {}, null, 2);
-    });
-  });
-
-  document.getElementById('reset-all').addEventListener('click', async () => {
-    for (const site of SITES) {
-      document.getElementById('sel-' + site).value =
-        JSON.stringify(defaults[site] || {}, null, 2);
-      document.getElementById('overlay-' + site).checked = true;
+const fields = {
+  rounds: ['auto_bounce_rounds', 3, 1],
+  delay: ['auto_bounce_delay_ms', 1000, 1000],
+  timeout: ['streaming_timeout_ms', 60000, 1000]
+};
+function describeRounds() {
+  const n = $('ab-rounds').valueAsNumber;
+  $('roundHint').textContent = $('ab-rounds').checkValidity() ?
+    'Up to ' + n*2 + ' messages. Starts only when you choose Auto in a chat.' :
+    'Choose 1 to 10 rounds.';
+}
+async function init() {
+  const defaults = await (await fetch(chrome.runtime.getURL('selectors.json'))).json();
+  const stored = await chrome.storage.local.get(['aicont_selectors','aicont_overlay', ...Object.values(fields).map(f => f[0])]);
+  for (const site of keys) {
+    $('switches').insertAdjacentHTML('beforeend', `<label>${badge(site)}${nameOf(site)}<input type="checkbox" id="overlay-${site}"></label>`);
+    $('editors').insertAdjacentHTML('beforeend', `<h2><label for="sel-${site}">${nameOf(site)}</label></h2><textarea id="sel-${site}" rows="6" spellcheck="false"></textarea><button id="reset-${site}">Reset ${nameOf(site)}</button>`);
+    $('reset-'+site).onclick = () => { $('sel-'+site).value = JSON.stringify(defaults[site], null, 2); };
+  }
+  function fill(data) {
+    for (const site of keys) {
+      $('overlay-'+site).checked = data.aicont_overlay?.[site] !== false;
+      $('sel-'+site).value = JSON.stringify({...defaults[site], ...data.aicont_selectors?.[site]}, null, 2);
     }
-    document.getElementById('ab-rounds').value = BOUNCE_DEFAULTS.rounds;
-    document.getElementById('ab-delay').value = BOUNCE_DEFAULTS.delay;
-    document.getElementById('ab-timeout').value = BOUNCE_DEFAULTS.timeout;
-    await chrome.storage.local.remove([
-      STORE_KEY, OVERLAY_KEY,
-      BOUNCE_KEYS.rounds, BOUNCE_KEYS.delay, BOUNCE_KEYS.timeout,
-    ]);
-    setStatus('Reset to defaults — reload chat tabs to apply.');
-  });
-
-  document.getElementById('save').addEventListener('click', async () => {
+    for (const [field,[key, fallback, factor]] of Object.entries(fields)) {
+      $('ab-'+field).value = (data[key] ?? fallback)/factor;
+    }
+    describeRounds();
+  }
+  fill(stored);
+  $('ab-rounds').oninput = describeRounds;
+  function showOptions(show) {
+    $('home').hidden = show;
+    $('options').hidden = !show;
+    $('settings').textContent = show ? '← Back' : 'Settings';
+    $('settings').setAttribute('aria-label', show ? 'Back' : 'Settings');
+    $('settings').title = show ? 'Back' : 'Settings';
+    window.scrollTo(0,0);
+  }
+  $('settings').onclick = () => showOptions($('options').hidden);
+  $('reset-all').onclick = () => {
+    fill({});
+    $('status').textContent = 'Press Save settings to apply defaults.';
+  };
+  $('save').onclick = async () => {
+    const changes = {aicont_overlay:{}};
     const selectors = {};
-    for (const site of SITES) {
-      const raw = document.getElementById('sel-' + site).value;
+    for (const [field,[key,,factor]] of Object.entries(fields)) {
+      const input = $('ab-'+field);
+      if (!input.checkValidity()) {
+        if (input.closest('details')) input.closest('details').open = true;
+        input.reportValidity();
+        return;
+      }
+      changes[key] = Math.round(input.valueAsNumber*factor);
+    }
+    for (const site of keys) {
+      changes.aicont_overlay[site] = $('overlay-'+site).checked;
       try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          throw new Error('not an object');
-        }
-        selectors[site] = parsed;
-      } catch (e) {
-        setStatus(`${site}: invalid JSON — ${e.message}`, true);
+        const data = JSON.parse($('sel-'+site).value);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error();
+        selectors[site] = data;
+      } catch {
+        $('status').textContent = 'Check the rules for ' + nameOf(site) + ' or reset them.';
         return;
       }
     }
-    const overlay = {};
-    for (const site of SITES) {
-      overlay[site] = document.getElementById('overlay-' + site).checked;
-    }
-    const put = {
-      [STORE_KEY]: selectors,
-      [OVERLAY_KEY]: overlay,
-    };
-    for (const [field, key] of Object.entries(BOUNCE_KEYS)) {
-      const id = { rounds: 'ab-rounds', delay: 'ab-delay', timeout: 'ab-timeout' }[field];
-      const n = parseInt(document.getElementById(id).value, 10);
-      if (Number.isFinite(n)) put[key] = n;
-    }
-    await chrome.storage.local.set(put);
-    setStatus('Saved — open chat tabs pick it up automatically.');
-  });
+    changes.aicont_selectors = selectors;
+    try { await chrome.storage.local.set(changes); }
+    catch { $('status').textContent = 'Could not save. Try again.'; return; }
+    $('status').textContent = '';
+    showOptions(false);
+    await home();
+    notice('Settings saved.');
+  };
+  $('test-selectors').onclick = async () => {
+    const out = $('selftest-results');
+    out.textContent = 'Checking…';
+    try {
+      const [tab] = await chrome.tabs.query({active:true,currentWindow:true});
+      const res = await chrome.tabs.sendMessage(tab.id, {type:'aicont-selftest'});
+      if (!res?.rows?.length) throw Error();
+      out.replaceChildren();
+      for (const item of res.rows) {
+        const row = document.createElement('div');
+        const invalid = item.error && item.error !== 'no matches';
+        row.className = 'row-line ' + (invalid ? 'bad' : item.matches ? 'ok' : '');
+        row.textContent = item.name.replaceAll('_',' ') + ' · ' +
+          (invalid ? 'Check selector' : item.matches ? 'Found ' + item.matches : 'Not visible');
+        if (item.name === 'last_assistant_message' && item.preview) {
+          row.textContent += ' · ' + item.preview;
+        }
+        out.append(row);
+      }
+    } catch { out.textContent = 'Open or reload a supported chat first.'; }
+  };
+  $('refresh').onclick = () => { if (!pending) home(); };
+  await home();
 }
-
-init();
+init().catch(() => notice('Reopen the extension to reconnect.', true));

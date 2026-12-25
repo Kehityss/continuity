@@ -152,10 +152,7 @@ async function runBounce(originTab, originSite, targetTab, targetSite, firstText
 
     // All rounds complete — return focus to the starting tab.
     try {
-      await chrome.tabs.update(originTab.id, {
-        active: true,
-        windowId: originTab.windowId,
-      });
+      await chrome.tabs.update(originTab.id, {active: true});
     } catch (e) { /* tab may be gone */ }
     bounceStatus(`Round ${rounds}/${rounds} done ✓ — auto-bounce complete`, 'ok');
   } catch (e) {
@@ -285,6 +282,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     const target = found.tab;
+    if (msg.targetTabId != null && msg.targetTabId !== target.id) {
+      sendResponse({ok:false, error:'target_changed'});
+      return;
+    }
 
     let res;
     try {
@@ -307,17 +308,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
 
-    await chrome.tabs.update(target.id, {
-      active: true,
-      windowId: target.windowId,
-    });
+    // A focus failure must never turn a completed send into a retry.
+    try {
+      await chrome.tabs.update(target.id, {active: true});
+      if (target.windowId !== fromTab.windowId) {
+        await chrome.windows.update(target.windowId, {focused: true});
+      }
+    } catch { /* already sent */ }
 
     const note = found.multiple
       ? ` (${found.count} ${LABEL[toSite]} tabs — used most recently active)`
       : '';
     safeSend(fromTab.id, {
       type: 'aicont-status',
-      line: `sent ✓ — switched to ${LABEL[toSite]}${note}`,
+      line: `Sent to ${LABEL[toSite]}${note}`,
       kind: 'ok',
     });
     safeSend(target.id, {
