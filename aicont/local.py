@@ -17,7 +17,11 @@ from .providers import InstalledOllama, ProviderError, _local_opener
 
 
 def data_dir():
-    return Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local/share") / "AI-Continuity"
+    if os.getenv("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "AI-Continuity"
+    xdg = os.getenv("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return base / "AI-Continuity"
 
 
 @contextmanager

@@ -6,8 +6,15 @@ Usage:
   python -m aicont.cli status --db PATH [TASK_ID]
   python -m aicont.cli result --db PATH TASK_ID
 
-State lives in a SQLite file (default ./aicont.db). Real tasks persist their
-route. Public routing requires explicit consent at submission.
+State lives in a SQLite file. Default: the per-user data dir
+(%LOCALAPPDATA%\\AI-Continuity\\aicont.db on Windows,
+$XDG_DATA_HOME/AI-Continuity/aicont.db or ~/.local/share/AI-Continuity/
+aicont.db elsewhere); AICONT_DB overrides it and --db overrides both.
+A legacy ./aicont.db in the CWD is noticed on stderr, not silently
+ignored. Paths inside cloud-sync folders (OneDrive/Dropbox/Google
+Drive/iCloud) trigger a one-line stderr warning; --quiet suppresses it.
+Real tasks persist their route. Public routing requires explicit consent
+at submission.
 """
 
 from __future__ import annotations
@@ -17,19 +24,75 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
+from typing import Optional
 
 from .engine import RunnerConfig, TaskRunner
 from . import handoff, vault
 from .agents import devin_catalog
+from .local import data_dir
 from .providers import InstalledOllama, ProviderRegistry
 from .routing import directed, registry_for, antigravity_status
 from .state import LeaseLostError, StateStore
 
-DEFAULT_DB = "aicont.db"
+CLOUD_SYNC_MARKERS = ("onedrive", "dropbox", "google drive", "icloud")
+CLOUD_SYNC_ENV_VARS = ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
+
+
+def _cloud_sync_marker(path: Path) -> Optional[str]:
+    """Name of the cloud-sync root containing path, else None."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path.absolute()
+    for var in CLOUD_SYNC_ENV_VARS:
+        root = os.environ.get(var)
+        if not root:
+            continue
+        try:
+            resolved.relative_to(Path(root).resolve())
+            return f"{var} root"
+        except (ValueError, OSError):
+            pass
+    text = str(resolved).lower()
+    for marker in CLOUD_SYNC_MARKERS:
+        if marker in text:
+            return marker
+    return None
+
+
+def resolve_db(args) -> Path:
+    """Resolve the SQLite path: --db > AICONT_DB > per-user default.
+
+    Per-user default is %LOCALAPPDATA%\\AI-Continuity\\aicont.db on
+    Windows, $XDG_DATA_HOME/AI-Continuity/aicont.db (or
+    ~/.local/share/AI-Continuity/aicont.db) elsewhere — keeping the
+    plaintext database out of cloud-synced working directories by
+    default. Emits one-line stderr notices for a legacy ./aicont.db and
+    for cloud-sync paths; --quiet suppresses both.
+    """
+    quiet = getattr(args, "quiet", False)
+    explicit = getattr(args, "db", None) or os.environ.get("AICONT_DB")
+    if explicit:
+        path = Path(explicit)
+    else:
+        path = data_dir() / "aicont.db"
+        legacy = Path("aicont.db")
+        if not quiet and legacy.exists() and not path.exists():
+            print("note: found aicont.db in the current directory; the "
+                  "default is now the per-user location — pass --db PATH "
+                  "to keep using it or move the file", file=sys.stderr)
+    if not quiet:
+        marker = _cloud_sync_marker(path)
+        if marker:
+            print(f"warning: database path is inside a cloud-sync folder "
+                  f"({marker}); prompts and outputs are plaintext — "
+                  "pass --db to relocate it", file=sys.stderr)
+    return path
 
 
 def _store(args) -> StateStore:
-    return StateStore(args.db)
+    return StateStore(resolve_db(args))
 
 
 def cmd_submit(args) -> int:
@@ -273,7 +336,11 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add_db(sp):
-        sp.add_argument("--db", default=DEFAULT_DB)
+        sp.add_argument("--db", default=None,
+                        help="SQLite path (default: per-user data dir; "
+                             "AICONT_DB env also honored)")
+        sp.add_argument("--quiet", action="store_true",
+                        help="suppress path notices/warnings")
 
     sp = sub.add_parser("submit"); add_db(sp)
     sp.add_argument("--route", choices=["simulate", "local", "public"],

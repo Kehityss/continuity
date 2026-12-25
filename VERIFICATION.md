@@ -184,12 +184,38 @@ Conditional steps implemented with sequential execution preserved:
   `https://github.com/Kehityss/continuity.git`. **No fetch/push/
   authentication was performed** — remote-facing steps are left to the
   operator.
-- DB-location note: README commands pass `--db` under
-  `%LOCALAPPDATA%\AI-Continuity\`, but `cli.DEFAULT_DB` is the
-  CWD-relative `aicont.db` — running without `--db` writes next to the
-  working directory. Documented behavior, unchanged this pass.
+- DB-location note (superseded by v0.7.1 addendum below): at hygiene
+  time `cli.DEFAULT_DB` was the CWD-relative `aicont.db`.
 - Explicit statement: **no database, vault artifact, or secret is
   tracked** in the initial commit (verified via `git ls-files`).
+
+## Default-DB-path addendum (v0.7.1)
+
+The CWD-relative `aicont.db` footgun is closed:
+
+- Default DB is now the per-user data dir —
+  `%LOCALAPPDATA%\AI-Continuity\aicont.db` on Windows,
+  `$XDG_DATA_HOME/AI-Continuity/aicont.db` (or
+  `~/.local/share/AI-Continuity/aicont.db`) elsewhere
+  (`local.data_dir()` gained XDG_DATA_HOME support). Parent dir is
+  created on first use by the existing `StateStore` mkdir.
+- Precedence: `--db` > `AICONT_DB` env > per-user default.
+- Backward compat: a legacy `./aicont.db` in the CWD produces a
+  one-line stderr notice (pass `--db` or move it) when the new default
+  does not yet exist — never a silent switch.
+- Cloud-sync guard: any resolved path under a OneDrive env root or
+  containing `OneDrive`/`Dropbox`/`Google Drive`/`iCloud` path markers
+  prints a one-line stderr warning; `--quiet` suppresses both notices.
+- `tests/test_defaults.py` (10 tests): per-user resolution under
+  isolated LOCALAPPDATA/XDG_DATA_HOME, env/flag precedence, legacy
+  notice on/off, cloud warning via env root and via path substring,
+  quiet suppression, and an end-to-end submit/run/status with no
+  `--db` against a temp LOCALAPPDATA.
+
+- `python -m unittest discover -s tests` → **110 tests, 109 pass,
+  1 opt-in Ollama skip, 0 failures** (~5.5s).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **110 tests, all pass, 0 skips**.
 
 ## Agent integration update
 

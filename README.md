@@ -1,4 +1,4 @@
-# AI-Continuity v0.7.0
+# AI-Continuity v0.7.1
 
 A zero-extra-cost, stdlib-only task continuity layer: durable task/checkpoint
 state, atomic cross-process claims with bounded leases and owner fencing,
@@ -13,7 +13,13 @@ tested configuration and observed limitations.
 
 Use one database for workers that share a queue and provider limits. Keep
 the live SQLite file on one machine, outside cloud sync folders. PowerShell
-examples below use the local application data directory.
+examples below use the local application data directory — which is now
+also the default (`%LOCALAPPDATA%\AI-Continuity\aicont.db`; `AICONT_DB`
+overrides it, `--db` overrides both, and a legacy `./aicont.db` in the
+CWD produces a one-line stderr notice rather than being silently ignored).
+If the resolved path lands inside a cloud-sync folder (OneDrive, Dropbox,
+Google Drive, iCloud — detected via env roots and path names), the CLI
+prints a one-line stderr warning; `--quiet` suppresses both notices.
 
 ```powershell
 $db = Join-Path $env:LOCALAPPDATA 'AI-Continuity\tasks.db'
@@ -478,6 +484,7 @@ tests/test_approval.py  Per-step human approval gates
 tests/test_validation.py Declarative output validators + failure routes
 tests/test_contention.py Claim-race backoff, contention metrics
 tests/test_branching.py   Dependency gating, skipped steps, migration
+tests/test_defaults.py    Default DB path, env precedence, path warnings
 ```
 
 ## Remaining gaps
@@ -502,6 +509,8 @@ tests/test_branching.py   Dependency gating, skipped steps, migration
 - `claim()` contention now backs off (bounded jitter) and is counted —
   see Concurrency semantics. Metrics are a persisted per-task counter;
   there is no per-runner breakdown or alerting.
+- `aicont/vault.py` hardcodes user vault names (`Vikas - Main Brain`,
+  `Vikas - Brain`) — redact before any public mirror.
 - `_first_invalid_step` re-evaluates every done step's spec on every
   drive-loop iteration — O(done steps × iterations); fine at current
   scale, could be cached by (output hash, spec hash) later.
