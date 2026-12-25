@@ -161,6 +161,36 @@ Conditional steps implemented with sequential execution preserved:
 - CLI smoke: `submit --depends-on '1=0'` → `run --once` → `done`;
   `status <id>` shows per-step depends_on arrays.
 
+## Repo-hygiene addendum (release prep, no network)
+
+- Secret/PII scan of the working tree: **no real secrets found**. Only
+  env-var *names* (`OPENROUTER_API_KEY`, `AICONT_DEVIN_FREE_UID`),
+  dummy test values (`"dummy-secret"`, `"fake"`), and public model UIDs
+  (`swe-2-flash-medium`, `swe-1-6-slow` — model identifiers, not
+  credentials). No literal `C:\Users\...` paths, no `*.db`/`*.sqlite`
+  files, no `.obsidian/`, no vault snapshots or handoff notes in the
+  tree. Nothing needed rotation; nothing was rewritten.
+- Personal identifiers kept deliberately: vault names `Vikas - Main
+  Brain` / `Vikas - Brain` appear in `aicont/vault.py` (functional
+  vault detection), README and this file. The remote repo is private,
+  and `vault.py` needs the names to find the vault — redacting code
+  would break the feature. Revisit before any public mirror.
+- `.gitignore` added covering `*.db(-wal/-shm)`, `*.sqlite*`,
+  `__pycache__/`, `*.pyc`, `.venv/`, `venv/`, `.obsidian/`,
+  `AI Continuity - *.md`, `nul`, `%DB%`, `Thumbs.db`, `Desktop.ini`,
+  `*.log`. `*.md` docs stay tracked.
+- Git: `git init -b main`, one initial commit (`c566e58`), annotated
+  tags `v0.4.0`–`v0.7.0`, remote `origin` =
+  `https://github.com/Kehityss/continuity.git`. **No fetch/push/
+  authentication was performed** — remote-facing steps are left to the
+  operator.
+- DB-location note: README commands pass `--db` under
+  `%LOCALAPPDATA%\AI-Continuity\`, but `cli.DEFAULT_DB` is the
+  CWD-relative `aicont.db` — running without `--db` writes next to the
+  working directory. Documented behavior, unchanged this pass.
+- Explicit statement: **no database, vault artifact, or secret is
+  tracked** in the initial commit (verified via `git ls-files`).
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama
