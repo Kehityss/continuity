@@ -113,14 +113,18 @@ class TaskRunner:
     # -- public API ----------------------------------------------------
 
     def submit(self, goal: str, steps: list, *, route: str = "legacy",
-               context: str = "", complexity: str = "simple") -> str:
-        task = self.store.create_task(goal, steps, route=route, context=context, complexity=complexity)
+               context: str = "", complexity: str = "simple",
+               role: Optional[str] = None) -> str:
+        task = self.store.create_task(goal, steps, route=route, context=context,
+                                      complexity=complexity, role=role)
         return task.id
 
-    def run_due(self, max_tasks: int = 10) -> list[str]:
-        """Claim and run all currently-due tasks once."""
+    def run_due(self, max_tasks: int = 10,
+                role: Optional[str] = None) -> list[str]:
+        """Claim and run all currently-due tasks once. role=NAME limits
+        the batch to that role's tasks plus unroled tasks."""
         ran: list[str] = []
-        for task in self.store.due_tasks()[:max_tasks]:
+        for task in self.store.due_tasks(role=role)[:max_tasks]:
             status = self.run_task(task.id, due_only=True)
             if status not in (CONTENDED, LEASE_LOST):
                 ran.append(task.id)

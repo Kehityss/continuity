@@ -1,4 +1,4 @@
-# AI-Continuity v0.7.1
+# AI-Continuity v0.8.0
 
 A zero-extra-cost, stdlib-only task continuity layer: durable task/checkpoint
 state, atomic cross-process claims with bounded leases and owner fencing,
@@ -307,6 +307,63 @@ Rules:
   exit). `status <id>` shows per-step `status`, `skipped`, and
   `depends_on`.
 
+### Roles and worker profiles
+
+Tasks can carry a **role** tag so specialized workers pick up only their
+share of the queue. Submit with `--role NAME` (lowercase `[a-z0-9_-]`,
+1–32 chars; stored on `tasks.role`, additive migration — NULL means
+"any worker", today's behavior):
+
+```powershell
+python -B -m aicont.cli submit --db $db --goal 'Review the patch' `
+  --step 'Check diff for bugs' --role reviewer
+python -B -m aicont.cli run --db $db --once --role reviewer
+```
+
+`run --role NAME` claims tasks tagged `NAME` **plus unroled tasks** — a
+role-less task is work for anyone; a role-tagged task is for that role
+only. A worker started without `--role` claims anything, exactly as
+before, so every existing command keeps working. `status` (list and
+single-task) shows `role`; `status --role NAME` filters the listing with
+the same unroled-inclusive semantics.
+
+**Profiles** map a role to submit/run defaults — a convenience, never a
+lock; explicit flags always win:
+
+```powershell
+python -B -m aicont.cli profile set reviewer --route simulate `
+  --validate nonempty --max-validate-retries 5 --notes 'strict review'
+python -B -m aicont.cli profile show reviewer
+python -B -m aicont.cli profile list
+python -B -m aicont.cli profile delete reviewer
+```
+
+Precedence at `submit --role`: `--route`/`--validate` flags > profile
+values > built-in defaults. The profile's `validate_spec` applies to
+every step that doesn't name its own `--validate`. At `run --role`, the
+profile's `max_validate_retries` becomes the default cap (an explicit
+`--max-validate-retries` still wins). Profiles live in the `profiles`
+table; an empty table is normal and old databases migrate unchanged.
+
+#### Worker swarm
+
+Many workers can share one queue — claims, leases and fencing are
+already per-task, so role workers never cross-claim:
+
+```powershell
+1..30 | ForEach-Object -Parallel {
+  python -B -m aicont.cli run --db $db --role coder --quiet
+} -ThrottleLimit 8
+```
+
+Honest ceiling: **this is a pattern, not a scheduler** — `run` stays a
+foreground loop per process and there is no orchestrator, fan-out, or
+worker registry. Local Ollama realistically serves 2–6 concurrent
+contexts depending on RAM/VRAM; each remote adapter is capped at 25
+attempts/day. A realistic pool is **4–8 active inference workers** with
+the rest parked or polling lightly — there is deliberately no
+worker-count cap in code; size it to your provider budget.
+
 ### Quotas and continuity
 
 Workers reserve calls in SQLite under a write lock before inference.
@@ -485,13 +542,16 @@ tests/test_validation.py Declarative output validators + failure routes
 tests/test_contention.py Claim-race backoff, contention metrics
 tests/test_branching.py   Dependency gating, skipped steps, migration
 tests/test_defaults.py    Default DB path, env precedence, path warnings
+tests/test_swarm.py       Roles, profiles, role-filtered claiming
 ```
 
 ## Remaining gaps
 
 - Steps are sequential only — dependency gating (`depends_on` →
-  `skipped`) is implemented, but there is still no true parallel
-  execution, branching fan-out, or conditions beyond dep status.
+  `skipped`) and role tagging are implemented, but there is still no
+  true parallel execution within a task, no fan-out orchestrator, and
+  no conditions beyond dep status. The swarm pattern is N independent
+  `run` processes, not coordinated agents.
 - Validators are declarative pattern checks, not semantic correctness —
   a spec can pass wrong output; `py_allow` constrains shape, not behavior.
 - No exactly-once side effects (see above) — no idempotency keys handed to

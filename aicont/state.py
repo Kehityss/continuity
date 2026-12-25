@@ -28,6 +28,7 @@ must live outside this database.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -87,6 +88,16 @@ CREATE TABLE IF NOT EXISTS provider_usage (
     blocked_until REAL NOT NULL DEFAULT 0,
     quota_hits INTEGER NOT NULL DEFAULT 0
 );
+
+-- Role -> submit/run defaults for worker profiles. Empty is normal;
+-- a profile is a convenience, never a lock (CLI flags always win).
+CREATE TABLE IF NOT EXISTS profiles (
+    role                  TEXT PRIMARY KEY,
+    route                 TEXT,
+    validate_spec         TEXT,
+    max_validate_retries  INTEGER,
+    notes                 TEXT
+);
 """
 
 # Applied idempotently to existing databases.
@@ -99,7 +110,15 @@ TASK_COLUMNS = {
     "handoff_to": "TEXT",
     "complexity": "TEXT NOT NULL DEFAULT 'simple'",
     "contended_count": "INTEGER NOT NULL DEFAULT 0",
+    "role": "TEXT",
 }
+
+# Worker role names: lowercase slug, 1..32 chars. NULL role = anyone.
+ROLE_RE = re.compile(r"[a-z0-9_-]{1,32}")
+
+
+def valid_role(role: Optional[str]) -> bool:
+    return bool(role) and ROLE_RE.fullmatch(role) is not None
 
 TASK_PENDING = "pending"
 TASK_RUNNING = "running"
@@ -158,6 +177,7 @@ class Task:
     handoff_to: Optional[str] = None
     complexity: str = "simple"
     contended_count: int = 0
+    role: Optional[str] = None
 
 
 class StateStore:
@@ -254,6 +274,68 @@ class StateStore:
         return [dict(r) for r in self._conn.execute(
             "SELECT * FROM provider_usage ORDER BY provider"
         )]
+
+    # -- worker profiles -------------------------------------------------
+
+    def set_profile(
+        self,
+        role: str,
+        *,
+        route: Optional[str] = None,
+        validate_spec: Optional[str] = None,
+        max_validate_retries: Optional[int] = None,
+        notes: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Upsert a role profile. None leaves an existing field unchanged
+        (and stores NULL on insert); there is no unset — delete + set to
+        clear a field."""
+        if not valid_role(role):
+            raise ValueError("invalid role (lowercase [a-z0-9_-], 1-32 chars)")
+        if route is not None and route not in ("legacy", "simulate", "local", "public"):
+            raise ValueError("invalid route")
+        if max_validate_retries is not None and max_validate_retries < 1:
+            raise ValueError("max_validate_retries must be >= 1")
+        existing = self.get_profile(role) or {}
+        merged = {
+            "role": role,
+            "route": route if route is not None else existing.get("route"),
+            "validate_spec": (
+                validate_spec if validate_spec is not None
+                else existing.get("validate_spec")
+            ),
+            "max_validate_retries": (
+                max_validate_retries if max_validate_retries is not None
+                else existing.get("max_validate_retries")
+            ),
+            "notes": notes if notes is not None else existing.get("notes"),
+        }
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO profiles"
+                " (role, route, validate_spec, max_validate_retries, notes)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (merged["role"], merged["route"], merged["validate_spec"],
+                 merged["max_validate_retries"], merged["notes"]),
+            )
+        return merged
+
+    def get_profile(self, role: str) -> Optional[dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM profiles WHERE role = ?", (role,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._conn.execute(
+            "SELECT * FROM profiles ORDER BY role"
+        )]
+
+    def delete_profile(self, role: str) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM profiles WHERE role = ?", (role,)
+            )
+        return cur.rowcount == 1
 
     # -- leasing ---------------------------------------------------------
 
@@ -359,18 +441,21 @@ class StateStore:
     # -- tasks ---------------------------------------------------------
 
     def create_task(self, goal: str, steps: list, *, route: str = "legacy",
-                    context: str = "", complexity: str = "simple") -> Task:
+                    context: str = "", complexity: str = "simple",
+                    role: Optional[str] = None) -> Task:
         if complexity not in ("simple", "complex"):
             raise ValueError("invalid complexity")
         if route not in ("legacy", "simulate", "local", "public") or (context and route != "local"):
             raise ValueError("invalid route or context policy")
+        if role is not None and not valid_role(role):
+            raise ValueError("invalid role (lowercase [a-z0-9_-], 1-32 chars)")
         task_id = uuid.uuid4().hex[:16]
         now = time.time()
         with self._conn:
             self._conn.execute(
-                "INSERT INTO tasks (id, goal, status, created_at, updated_at, route, context, complexity)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (task_id, goal, TASK_PENDING, now, now, route, context, complexity),
+                "INSERT INTO tasks (id, goal, status, created_at, updated_at, route, context, complexity, role)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, goal, TASK_PENDING, now, now, route, context, complexity, role),
             )
             for idx, item in enumerate(steps):
                 # Steps may be plain prompt strings or dicts:
@@ -406,27 +491,41 @@ class StateStore:
         ).fetchone()
         return self._row_to_task(row) if row else None
 
-    def list_tasks(self, status: Optional[str] = None) -> list[Task]:
+    def list_tasks(self, status: Optional[str] = None,
+                   role: Optional[str] = None) -> list[Task]:
+        sql = "SELECT * FROM tasks"
+        clauses, params = [], []
         if status:
-            rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE status = ? ORDER BY created_at",
-                (status,),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM tasks ORDER BY created_at"
-            ).fetchall()
+            clauses.append("status = ?")
+            params.append(status)
+        if role is not None:
+            clauses.append("(role = ? OR role IS NULL)")
+            params.append(role)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at"
+        rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_task(r) for r in rows]  # type: ignore[misc]
 
-    def due_tasks(self, now: Optional[float] = None) -> list[Task]:
-        """Skip all active leases so they cannot starve the next due batch."""
+    def due_tasks(self, now: Optional[float] = None,
+                  role: Optional[str] = None) -> list[Task]:
+        """Skip all active leases so they cannot starve the next due batch.
+
+        role=None returns everything (default). role=NAME returns tasks
+        tagged with that role plus unroled tasks — a role-less task is
+        work for anyone; a role-tagged task is for that role only."""
         now = now if now is not None else time.time()
+        role_filter = " AND (role = ? OR role IS NULL)" if role is not None else ""
+        params = [TASK_PENDING, TASK_WAITING, now, TASK_RUNNING, now]
+        if role is not None:
+            params.append(role)
         rows = self._conn.execute(
             "SELECT * FROM tasks WHERE"
             " ((status IN (?, ?) AND next_retry_at <= ?) OR status = ?)"
             " AND (lease_expires_at IS NULL OR lease_expires_at <= ?)"
+            + role_filter +
             " ORDER BY created_at",
-            (TASK_PENDING, TASK_WAITING, now, TASK_RUNNING, now),
+            params,
         ).fetchall()
         return [self._row_to_task(r) for r in rows]  # type: ignore[misc]
 
@@ -850,4 +949,5 @@ class StateStore:
                 if "contended_count" in row.keys()
                 else 0
             ),
+            role=row["role"] if "role" in row.keys() else None,
         )

@@ -5,6 +5,7 @@ Usage:
   python -m aicont.cli run    --db PATH [--once]
   python -m aicont.cli status --db PATH [TASK_ID]
   python -m aicont.cli result --db PATH TASK_ID
+  python -m aicont.cli profile set|show|list|delete ...
 
 State lives in a SQLite file. Default: the per-user data dir
 (%LOCALAPPDATA%\\AI-Continuity\\aicont.db on Windows,
@@ -33,7 +34,7 @@ from .agents import devin_catalog
 from .local import data_dir
 from .providers import InstalledOllama, ProviderRegistry
 from .routing import directed, registry_for, antigravity_status
-from .state import LeaseLostError, StateStore
+from .state import LeaseLostError, StateStore, valid_role
 
 CLOUD_SYNC_MARKERS = ("onedrive", "dropbox", "google drive", "icloud")
 CLOUD_SYNC_ENV_VARS = ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
@@ -96,57 +97,73 @@ def _store(args) -> StateStore:
 
 
 def cmd_submit(args) -> int:
-    route = args.route or ("local" if args.vault or os.getenv("AICONT_ENABLE_OLLAMA") == "1"
-                           else "simulate")
-    if args.vault and route != "local":
-        raise ValueError("vault requires local routing")
-    if any(vault.SECRET.search(text) for text in [args.goal, *args.step]):
-        print("Rejected a possible credential. Tasks are stored in plaintext.", file=sys.stderr)
-        return 2
-    context = vault.read_context() if args.vault else ""
-    gated = set(args.approval or [])
-    validations = {}
-    for item in args.validate or []:
-        idx_s, sep, spec = item.partition("=")
-        if not sep or not idx_s.strip().isdigit():
-            raise ValueError("--validate expects IDX=SPEC (0-based step index)")
-        idx = int(idx_s)
-        if idx >= len(args.step):
-            raise ValueError(f"--validate index {idx} out of range")
-        validations[idx] = spec
-    dependencies = {}
-    for item in args.depends_on or []:
-        idx_s, sep, dep_s = item.partition("=")
-        if not sep or not idx_s.strip().isdigit():
-            raise ValueError("--depends-on expects IDX=DEP,DEP,...")
-        idx = int(idx_s)
-        if idx >= len(args.step):
-            raise ValueError(f"--depends-on index {idx} out of range")
-        try:
-            dependencies[idx] = [int(d) for d in dep_s.split(",") if d.strip()]
-        except ValueError:
-            raise ValueError("--depends-on deps must be integer indices") from None
-    steps = []
-    for i, s in enumerate(args.step):
-        step = {"prompt": s, "approval": i in gated}
-        if i in validations:
-            step["validate"] = validations[i]
-        if i in dependencies:
-            step["depends_on"] = dependencies[i]
-        steps.append(step)
     store = _store(args)
-    task_id = store.create_task(args.goal, steps, route=route, context=context,
-                                complexity=args.complexity).id
-    print(json.dumps({"task_id": task_id, "steps": len(args.step)}))
-    store.close()
-    return 0
+    try:
+        profile = store.get_profile(args.role) if args.role else None
+        route = (args.route
+                 or (profile or {}).get("route")
+                 or ("local" if args.vault or os.getenv("AICONT_ENABLE_OLLAMA") == "1"
+                     else "simulate"))
+        if args.vault and route != "local":
+            raise ValueError("vault requires local routing")
+        if any(vault.SECRET.search(text) for text in [args.goal, *args.step]):
+            print("Rejected a possible credential. Tasks are stored in plaintext.", file=sys.stderr)
+            return 2
+        context = vault.read_context() if args.vault else ""
+        profile_spec = (profile or {}).get("validate_spec") or ""
+        gated = set(args.approval or [])
+        validations = {}
+        for item in args.validate or []:
+            idx_s, sep, spec = item.partition("=")
+            if not sep or not idx_s.strip().isdigit():
+                raise ValueError("--validate expects IDX=SPEC (0-based step index)")
+            idx = int(idx_s)
+            if idx >= len(args.step):
+                raise ValueError(f"--validate index {idx} out of range")
+            validations[idx] = spec
+        dependencies = {}
+        for item in args.depends_on or []:
+            idx_s, sep, dep_s = item.partition("=")
+            if not sep or not idx_s.strip().isdigit():
+                raise ValueError("--depends-on expects IDX=DEP,DEP,...")
+            idx = int(idx_s)
+            if idx >= len(args.step):
+                raise ValueError(f"--depends-on index {idx} out of range")
+            try:
+                dependencies[idx] = [int(d) for d in dep_s.split(",") if d.strip()]
+            except ValueError:
+                raise ValueError("--depends-on deps must be integer indices") from None
+        steps = []
+        for i, s in enumerate(args.step):
+            step = {"prompt": s, "approval": i in gated}
+            # Explicit --validate wins; the role profile supplies the
+            # default spec for steps that don't name one.
+            spec = validations.get(i, profile_spec)
+            if spec:
+                step["validate"] = spec
+            if i in dependencies:
+                step["depends_on"] = dependencies[i]
+            steps.append(step)
+        task_id = store.create_task(args.goal, steps, route=route, context=context,
+                                    complexity=args.complexity,
+                                    role=args.role).id
+        print(json.dumps({"task_id": task_id, "steps": len(args.step),
+                          "role": args.role}))
+        return 0
+    finally:
+        store.close()
 
 
 def cmd_run(args) -> int:
     if args.via and not args.task_id:
         print("--via requires --task-id", file=sys.stderr)
         return 2
+    if args.role is not None and not valid_role(args.role):
+        raise ValueError("invalid role (lowercase [a-z0-9_-], 1-32 chars)")
     store = _store(args)
+    profile = store.get_profile(args.role) if args.role else None
+    mvr_default = ((profile or {}).get("max_validate_retries")
+                   if (profile or {}).get("max_validate_retries") else 3)
     if args.task_id:
         try:
             task = store.get_task(args.task_id)
@@ -166,7 +183,8 @@ def cmd_run(args) -> int:
                                   on_validate_fail=args.on_validate_fail,
                                   max_validate_retries=(
                                       args.max_validate_retries
-                                      if args.max_validate_retries is not None else 3))
+                                      if args.max_validate_retries is not None
+                                      else mvr_default))
             status = TaskRunner(store, reg, config).run_task(task.id, due_only=True)
             if args.publish:
                 vault.publish(store)
@@ -180,10 +198,11 @@ def cmd_run(args) -> int:
                           on_validate_fail=args.on_validate_fail,
                           max_validate_retries=(
                               args.max_validate_retries
-                              if args.max_validate_retries is not None else 3))
+                              if args.max_validate_retries is not None
+                              else mvr_default))
     runner = TaskRunner(store, ProviderRegistry(), config, registry_for=registry_for)
     if args.once or args.one_step:
-        ran = runner.run_due()
+        ran = runner.run_due(role=args.role)
         if args.publish:
             vault.publish(store)
         print(json.dumps({"ran": ran}))
@@ -191,7 +210,7 @@ def cmd_run(args) -> int:
         # Bounded foreground loop; Ctrl+C to stop. Not a service.
         try:
             while True:
-                ran = runner.run_due()
+                ran = runner.run_due(role=args.role)
                 if ran and args.publish:
                     vault.publish(store)
                 if not ran:
@@ -208,6 +227,7 @@ def cmd_status(args) -> int:
         t = store.get_task(args.task_id)
         print(json.dumps({
             "id": t.id, "goal": t.goal, "status": t.status, "route": t.route,
+            "role": t.role,
             "current_step": t.current_step, "attempts": t.attempts, "handoff_to": t.handoff_to,
             "pending_approval": store.pending_approval(t.id),
             "steps": [
@@ -225,8 +245,9 @@ def cmd_status(args) -> int:
     else:
         tasks = [
             {"id": t.id, "status": t.status, "step": t.current_step,
-             "attempts": t.attempts, "goal": t.goal[:60], "route": t.route}
-            for t in store.list_tasks()
+             "attempts": t.attempts, "goal": t.goal[:60], "route": t.route,
+             "role": t.role}
+            for t in store.list_tasks(role=args.role)
         ]
         print(json.dumps({"tasks": tasks}, indent=2))
     store.close()
@@ -326,6 +347,38 @@ def cmd_handoff(args):
         store.close()
 
 
+def cmd_profile(args) -> int:
+    store = _store(args)
+    try:
+        if args.profile_action == "set":
+            if not args.role:
+                raise ValueError("profile set requires a role")
+            out = store.set_profile(
+                args.role, route=args.p_route,
+                validate_spec=args.p_validate,
+                max_validate_retries=args.p_max_validate_retries,
+                notes=args.p_notes)
+            print(json.dumps({"profile": out}))
+            return 0
+        if args.profile_action == "show":
+            if not args.role:
+                raise ValueError("profile show requires a role")
+            prof = store.get_profile(args.role)
+            print(json.dumps({"profile": prof} if prof else {"error": "not found"}))
+            return 0 if prof else 1
+        if args.profile_action == "list":
+            print(json.dumps({"profiles": store.list_profiles()}, indent=2))
+            return 0
+        # delete
+        if not args.role:
+            raise ValueError("profile delete requires a role")
+        ok = store.delete_profile(args.role)
+        print(json.dumps({"deleted": ok, "role": args.role}))
+        return 0 if ok else 1
+    finally:
+        store.close()
+
+
 def cmd_vault_init(args):
     print(json.dumps({"created": vault.initialize(), "note": vault.CONTEXT}))
     return 0
@@ -359,6 +412,9 @@ def main(argv=None) -> int:
     sp.add_argument("--depends-on", action="append", default=[],
                     metavar="IDX=DEPS", help="step IDX depends on earlier steps "
                     "DEPS (comma-separated 0-based indices); skipped if any dep fails")
+    sp.add_argument("--role", default=None, metavar="NAME",
+                    help="worker role tag (lowercase [a-z0-9_-], 1-32 chars); "
+                         "only workers run --role NAME (or no role) claim it")
     sp.set_defaults(fn=cmd_submit)
 
     sp = sub.add_parser("run"); add_db(sp)
@@ -371,14 +427,19 @@ def main(argv=None) -> int:
                     help="retry (default): discard bad output and re-run within attempt "
                          "bounds; park: keep output and pause at an approval gate")
     sp.add_argument("--max-validate-retries", type=int, default=None,
-                    help="cap on validation failures per step (default 3); shared by "
-                         "retry and park modes")
+                    help="cap on validation failures per step (default 3, or the "
+                         "role profile's value); shared by retry and park modes")
+    sp.add_argument("--role", default=None, metavar="NAME",
+                    help="claim only tasks tagged with this role plus unroled "
+                         "tasks; omit to claim anything")
     sp.add_argument("--publish", action="store_true", help="update the vault status note")
     sp.add_argument("--poll", type=float, default=5.0)
     sp.set_defaults(fn=cmd_run)
 
     sp = sub.add_parser("status"); add_db(sp)
     sp.add_argument("task_id", nargs="?")
+    sp.add_argument("--role", default=None, metavar="NAME",
+                    help="list only tasks for this role plus unroled tasks")
     sp.set_defaults(fn=cmd_status)
 
     sp = sub.add_parser("result"); add_db(sp)
@@ -389,6 +450,19 @@ def main(argv=None) -> int:
     sp.set_defaults(fn=cmd_usage)
     sp = sub.add_parser("metrics"); add_db(sp)
     sp.set_defaults(fn=cmd_metrics)
+
+    sp = sub.add_parser("profile"); add_db(sp)
+    sp.add_argument("profile_action",
+                    choices=["set", "show", "list", "delete"])
+    sp.add_argument("role", nargs="?", help="role name for set/show/delete")
+    sp.add_argument("--route", dest="p_route", default=None,
+                    choices=["simulate", "local", "public", "legacy"])
+    sp.add_argument("--validate", dest="p_validate", default=None, metavar="SPEC",
+                    help="default validator spec applied to submitted steps")
+    sp.add_argument("--max-validate-retries", dest="p_max_validate_retries",
+                    type=int, default=None)
+    sp.add_argument("--notes", dest="p_notes", default=None)
+    sp.set_defaults(fn=cmd_profile)
 
     for name in ("approve", "reject"):
         sp = sub.add_parser(name); add_db(sp)

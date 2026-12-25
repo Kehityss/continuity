@@ -217,6 +217,42 @@ The CWD-relative `aicont.db` footgun is closed:
 - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
   **110 tests, all pass, 0 skips**.
 
+## Roles/profiles addendum (v0.8.0)
+
+Foundation for a role-based worker swarm — roles + profiles only; no
+orchestrator, no parallel steps, sequential execution preserved:
+
+- `tasks.role TEXT` (nullable) via the idempotent migration; NULL =
+  any worker can claim. `submit --role NAME` validates
+  `[a-z0-9_-]{1,32}`; invalid rejected at submit/run.
+- `due_tasks(role=NAME)` returns role=NAME **or** role IS NULL —
+  unroled work is for anyone, role-tagged work is for that role only.
+  `run --role NAME` filters `run_due`; no `--role` claims anything
+  (backward compatible — the full pre-existing suite passes untouched).
+- New `profiles` table (`role` PK, `route`, `validate_spec`,
+  `max_validate_retries`, `notes`) + `profile set/show/list/delete`
+  CLI. Precedence at submit: explicit flag > profile > default;
+  profile `validate_spec` fills steps lacking `--validate`; profile
+  `max_validate_retries` is the `run --role` default cap. Profiles are
+  convenience, never a lock.
+- `status` shows `role` per task and supports `status --role NAME`
+  (same unroled-inclusive filter).
+- Sizing is documented, not enforced: README "Worker swarm" gives the
+  30-process PowerShell pattern and the honest ceiling (2–6 local
+  Ollama contexts, 25 attempts/day/remote adapter → 4–8 active
+  inference workers). No worker-count cap in code.
+- `tests/test_swarm.py` (11 tests): v0.7→v0.8 migration idempotency,
+  role persist/validation, due_tasks filter semantics, role-claim
+  isolation, no-role backward compat, CONTENDED backoff under role
+  filtering, profile CRUD round-trip (store + CLI), profile defaults
+  with flag override, and a two-worker end-to-end with zero
+  cross-claiming.
+
+- `python -m unittest discover -s tests` → **121 tests, 120 pass,
+  1 opt-in Ollama skip, 0 failures** (~5.7s).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **121 tests, all pass, 0 skips** (~8.1s).
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama
