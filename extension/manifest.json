@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI-Continuity Relay",
-  "version": "0.1.0",
+  "version": "0.3.1",
   "description": "One-press relay between a Devin chat tab and a DeepSeek chat tab.",
   "permissions": ["tabs", "scripting", "storage", "alarms"],
   "host_permissions": [

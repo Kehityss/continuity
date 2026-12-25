@@ -15,6 +15,9 @@ venv/
 .obsidian/
 AI Continuity - *.md
 
+# Build artifacts
+dist/
+
 # OS / editor noise
 nul
 %DB%

@@ -491,6 +491,45 @@ integration — left untouched and uncommitted.)
 - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
   **156 tests, 155 pass, 1 skip, 0 failures**.
 
+## Extension-packaging addendum (extension-v0.3.1)
+
+Build tooling only — no runtime code changed. `extension/manifest.json`
+version bumped 0.1.0 → 0.3.1 to match the shipped feature level (tags
+had reached extension-v0.3.0 while the manifest was still 0.1.0).
+
+- `scripts/build_extension.ps1`: reads `version` from
+  `extension/manifest.json` (fails clearly if missing/non-string),
+  zips the CONTENTS of `extension/` (zip root = `manifest.json`, not
+  an `extension/` folder) to `dist/ai-continuity-extension-v<VERSION>.zip`.
+  Excludes dotfiles, `*.map`, `*.swp`, `Thumbs.db`, `.DS_Store`,
+  `node_modules/`, `.git/`, `__pycache__/`; never excludes
+  `.js`/`.html`/`.css`/`.md`/`manifest.json`/`selectors.json`/icons.
+  Deterministic: name-sorted entries + fixed 1980-01-01 timestamp via
+  `System.IO.Compression` — two consecutive builds produced identical
+  SHA256 (`749b97d8…ed47c8`).
+- `scripts/install_extension.ps1`: picks newest
+  `dist/ai-continuity-extension-*.zip`, wipes
+  `%LOCALAPPDATA%\AI-Continuity\extension\`, extracts, verifies
+  `manifest.json` landed at the root, prints the path + the manual
+  chrome://extensions → Developer mode → Load unpacked steps. Does
+  NOT attempt CLI install (Chrome blocks it). Idempotent — ran twice.
+- `.gitignore` gains `dist/`; `scripts/` added. Both .ps1 files are
+  ASCII-only (PS 5.1 reads BOM-less files as ANSI — non-ASCII
+  punctuation broke parsing once, fixed).
+- Zip verified by Expand-Archive to %TEMP%\ext-check: root contains
+  `manifest.json`, `selectors.json`, `content-common.js`,
+  `content-devin.js`, `content-deepseek.js`, `content-gemini.js`,
+  `background.js`, `popup.html`, `popup.js`, `overlay.css`,
+  `README.md` — 11 files, correct layout.
+- Python suite cannot drive PowerShell — verification is the commands
+  above (run and reported verbatim in the session). Suite unchanged:
+  tree contained only this pass's own changes at run time.
+
+- `python -B -m unittest discover -s tests` → **159 tests, 157 pass,
+  2 skips, 0 failures**.
+- `AICONT_ENABLE_OLLAMA=1 python -B -m unittest discover -s tests` →
+  **159 tests, 158 pass, 1 skip, 0 failures**.
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama

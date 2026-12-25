@@ -663,6 +663,22 @@ See
 `extension/README.md` for install and selector-maintenance notes; it
 is ToS-risky and selector-fragile by nature.
 
+### Packaging the extension
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_extension.ps1
+# -> dist/ai-continuity-extension-v<VERSION>.zip (version from manifest.json)
+
+powershell -ExecutionPolicy Bypass -File scripts\install_extension.ps1
+# -> extracts to %LOCALAPPDATA%\AI-Continuity\extension\ and prints
+#    the Load-unpacked folder path + instructions
+```
+
+A `.zip` **cannot** be loaded via Chrome's "Load unpacked" — you must
+extract it first. The install helper does this for you. The zip is
+for archiving/sharing, not for one-step installation. `dist/` is
+git-ignored.
+
 ## Remaining gaps
 
 - Steps are sequential only — dependency gating (`depends_on` →
