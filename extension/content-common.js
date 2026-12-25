@@ -155,8 +155,64 @@
     return els.length ? els[els.length - 1].textContent || '' : '';
   }
 
-  function extractMessage() {
+  // Uniform cleanup for every extraction path: strip zero-width chars,
+  // normalize newlines, collapse runs, cap at 50k chars.
+  const EXTRACT_CAP = 50000;
+  function cleanExtracted(text) {
+    return String(text || '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+      .slice(0, EXTRACT_CAP);
+  }
+
+  let axWarned = false;
+  function warnAxFallback(res) {
+    if (axWarned || !statusEl) return;
+    axWarned = true;
+    const why = res && res.error === 'ax_ambiguous'
+      ? 'AX extraction uncertain'
+      : 'AX extraction unavailable';
+    setStatus(why + ' — used selector', 'error');
+  }
+
+  // Extraction order (documented in README):
+  //   1. per-site extractor registry (extractors.js, DOMParser snapshot)
+  //   2. AX tree via chrome.debugger (opt-in: spec.use_ax_tree)
+  //   3. CSS selector (original path, last resort)
+  async function extractMessage() {
     const spec = settings.selectors[SITE] || {};
+
+    // 1. Registry extractor — cheapest, curated per host.
+    try {
+      if (window.AICONT_EXTRACT && window.AICONT_EXTRACT.run) {
+        const r = window.AICONT_EXTRACT.run(location.hostname, spec);
+        if (r && r.text) return cleanExtracted(r.text);
+      }
+    } catch (e) { /* fall through to AX/selector */ }
+
+    // 2. AX tree — opt-in; a debugger attach shows Chrome's banner.
+    if (spec.use_ax_tree) {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'aicont-ax-extract',
+          spec: {
+            ax_message_roles: spec.ax_message_roles,
+            ax_ignore_roles: spec.ax_ignore_roles,
+            ax_ignore_names: spec.ax_ignore_names,
+            ax_container_hint: spec.ax_container_hint,
+            ax_min_chars: spec.ax_min_chars,
+          },
+        });
+        if (res && res.ok && res.text) return cleanExtracted(res.text);
+        warnAxFallback(res || { error: 'ax_unavailable' });
+      } catch (e) {
+        warnAxFallback({ error: 'ax_unavailable' });
+      }
+    }
+
+    // 3. CSS selector — the original path.
     const els = queryAllSafe(document, spec.last_assistant_message);
     if (!els.length) return '';
     const el = els[els.length - 1]; // most recent assistant message
@@ -167,7 +223,7 @@
     }
 
     const text = clone.textContent || '';
-    return text.trim() ? text : '';
+    return text.trim() ? cleanExtracted(text) : '';
   }
 
   // ---------- paste + send (target side) ----------
@@ -591,7 +647,7 @@
       setStatus('no target tab open', 'error');
       return;
     }
-    const text = extractMessage();
+    const text = await extractMessage();
     if (!text) return setStatus('empty_message', 'error');
     await sendReply(target, text);
   }
@@ -607,7 +663,7 @@
       setStatus('no target tab open', 'error');
       return;
     }
-    const text = extractMessage();
+    const text = await extractMessage();
     if (!text) {
       setStatus('error: empty message', 'error');
       return;
@@ -661,7 +717,7 @@
     });
     const w = await waitForStreamDone(baseline);
     if (!w.ok) { sendResponse(w); return; }
-    const out = extractMessage();
+    const out = await extractMessage();
     if (!out) { sendResponse({ ok: false, error: 'empty_message' }); return; }
     sendResponse({ ok: true, text: out });
   }
@@ -671,17 +727,23 @@
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'aicont-preview') {
-      const text = extractMessage();
-      preview = {text, revision:crypto.randomUUID()};
-      sendResponse({preview:text, revision:preview.revision});
-      return false;
+      extractMessage()
+        .then((text) => {
+          preview = {text, revision:crypto.randomUUID()};
+          sendResponse({preview:text, revision:preview.revision});
+        })
+        .catch(() => sendResponse({preview:'', revision:null}));
+      return true;
     }
     if (msg.type === 'aicont-share') {
-      if (!preview || preview.revision !== msg.revision || preview.text !== extractMessage()) {
-        sendResponse({ok:false, message:'The reply changed. Refresh the preview first.'});
-        return false;
-      }
-      sendReply(msg.target, preview.text, msg.targetTabId).then(sendResponse);
+      (async () => {
+        const current = await extractMessage();
+        if (!preview || preview.revision !== msg.revision || preview.text !== current) {
+          sendResponse({ok:false, message:'The reply changed. Refresh the preview first.'});
+          return;
+        }
+        sendResponse(await sendReply(msg.target, preview.text, msg.targetTabId));
+      })();
       return true;
     }
     if (msg.type === 'aicont-paste') {
@@ -696,9 +758,38 @@
       return true;
     }
     if (msg.type === 'aicont-selftest') {
-      loadSettings()
-        .then(() => sendResponse(selfTest()))
-        .catch((e) => sendResponse({ site: SITE, rows: [], error: String(e) }));
+      (async () => {
+        await loadSettings();
+        const out = selfTest();
+        // AX-tree row: only when the site opted in via use_ax_tree.
+        const spec = settings.selectors[SITE] || {};
+        if (spec.use_ax_tree) {
+          try {
+            const res = await chrome.runtime.sendMessage({
+              type: 'aicont-ax-extract',
+              spec: {
+                ax_message_roles: spec.ax_message_roles,
+                ax_ignore_roles: spec.ax_ignore_roles,
+                ax_ignore_names: spec.ax_ignore_names,
+                ax_container_hint: spec.ax_container_hint,
+                ax_min_chars: spec.ax_min_chars,
+              },
+            });
+            out.rows.push({
+              name: 'ax_tree',
+              matches: res && res.ok ? (res.candidates || 0) : 0,
+              preview: res && res.ok && res.picked
+                ? res.picked.preview : (res && res.preview) || null,
+              error: res && res.ok ? null
+                : (res && res.error) || 'ax_unavailable',
+            });
+          } catch (e) {
+            out.rows.push({ name: 'ax_tree', matches: 0, preview: null,
+                            error: 'ax_unavailable' });
+          }
+        }
+        sendResponse(out);
+      })().catch((e) => sendResponse({ site: SITE, rows: [], error: String(e) }));
       return true;
     }
     if (msg.type === 'aicont-bounce-state') {

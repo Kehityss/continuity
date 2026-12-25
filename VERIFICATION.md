@@ -681,3 +681,40 @@ abort before any paste. **Live submits were NOT tested** (operator
 approval pending; quota preservation). C# checks: 59 pass via
 `scripts\build_overlay.ps1` (includes the 20-pair switch test and the
 TransferChecks harness). Python suite unchanged.
+
+## AX-tree extraction + MCP server + desktop snapshot (addendum)
+
+Date: this pass. Three tracks, one commit.
+
+Extension (opt-in): `debugger` permission added; `ax-extract.js`
+runs in the background worker via chrome.debugger
+(Accessibility.getFullAXTree -> normalize -> role/name filters ->
+last-candidate pick -> confidence gate). `use_ax_tree` defaults false
+for all three sites — the AX path is OFF unless enabled per site, and
+Chrome's "debugging this tab" banner appears only during the brief
+attach. `extractors.js` adds the Clipper-style registry
+(DOMP parser snapshot, never live DOM; strict->relaxed retry under
+50 words). Extraction order: registry -> AX -> CSS selector; any AX
+failure falls back with a non-fatal warning. Lazy content-script
+bootstrap DEFERRED — the overlay must be visible on load, so a
+relay-action-only injection would hide it.
+
+MCP server: `aicont/mcp_server.py`, stdlib-only line-delimited
+JSON-RPC over stdio. Tools: submit_task, get_task, list_tasks,
+run_once, approve_task, reject_task, usage. Read-only tools never
+mutate; run_once is the only executing tool. -32601/-32602 with
+actionable messages. tests/test_mcp.py: 8 tests.
+
+Desktop: `desktop/Snapshot.cs` — UIA-free snapshot/ref/generation
+core (Build, TryResolve with stale_ref rejection, Scope drill-down,
+PARTIAL/truncated markers, Diff). ChatBridge walks UIA into RawNode
+(ValuePattern only, depth/budget capped) as the candidate source;
+clipboard-copy still wins via final_answer_patterns. ignore_roles /
+ignore_names added to extraction rules (name ignores only fire on
+names <=60 chars). Preview reply reports snapshot stats + filtered
+counts by reason.
+
+Untested live: AX path against real DOMs, MCP server against a real
+MCP client, desktop snapshot against live UIA trees. Unit coverage
+only. Python suite and C# checks below; no live submits to any AI
+account.

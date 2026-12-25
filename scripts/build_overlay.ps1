@@ -7,14 +7,14 @@ $refs = @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Web.E
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $binary = Join-Path $dist 'AI-Continuity.exe'
-& "$fw\csc.exe" /nologo /codepage:65001 /target:winexe /optimize+ @refs "/out:$binary" "$root\desktop\ChatBridge.cs" "$root\desktop\Overlay.cs" "$root\desktop\Transfer.cs" "$root\desktop\Extraction.cs"
+& "$fw\csc.exe" /nologo /codepage:65001 /target:winexe /optimize+ @refs "/out:$binary" "$root\desktop\ChatBridge.cs" "$root\desktop\Overlay.cs" "$root\desktop\Transfer.cs" "$root\desktop\Extraction.cs" "$root\desktop\Snapshot.cs"
 if ($LASTEXITCODE -ne 0) { throw 'Overlay build failed' }
 Copy-Item "$root\desktop\extraction_rules.json" (Join-Path $dist 'extraction_rules.json') -Force
 $run = Start-Process -FilePath $binary -ArgumentList '--test' -PassThru -Wait -WindowStyle Hidden
 if ($run.ExitCode -ne 0) { throw 'Pair switching checks failed' }
 Write-Output "Verified 20 ordered chat pairs. Built $binary"
 $checks = Join-Path $dist 'TransferChecks.exe'
-& "$fw\csc.exe" /nologo /codepage:65001 /target:exe /optimize+ @refs "/out:$checks" "$root\desktop\ChatBridge.cs" "$root\desktop\Transfer.cs" "$root\desktop\Extraction.cs" "$root\tests\TransferChecks.cs"
+& "$fw\csc.exe" /nologo /codepage:65001 /target:exe /optimize+ @refs "/out:$checks" "$root\desktop\ChatBridge.cs" "$root\desktop\Transfer.cs" "$root\desktop\Extraction.cs" "$root\desktop\Snapshot.cs" "$root\tests\TransferChecks.cs"
 if ($LASTEXITCODE -ne 0) { throw 'Transfer check build failed' }
 & $checks
 if ($LASTEXITCODE -ne 0) { throw 'Transfer checks failed' }

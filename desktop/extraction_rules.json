@@ -15,6 +15,19 @@
       "assistant said", "sidebar", "tip", "draft", "regenerate",
       "share", "thumb", "citation", "source"
     ],
+    "ignore_roles": [
+      "button", "toolbar", "menu", "menubar", "menuitem", "tab",
+      "tabitem", "hyperlink", "image", "scrollbar", "statusbar",
+      "titlebar", "thumb", "splitbutton", "combobox", "list",
+      "listitem", "tree", "treeitem", "progressbar", "animation",
+      "pager", "header", "footer", "tooltip", "appbar"
+    ],
+    "ignore_names": [
+      "copy", "stop generating", "stop", "regenerate", "share",
+      "good response", "read aloud", "edit", "timestamp",
+      "new chat", "search", "settings", "upgrade", "you said",
+      "assistant said"
+    ],
     "final_answer_patterns": []
   },
   "apps": {
@@ -23,19 +36,19 @@
       "ignore_patterns": ["ds-button", "ds-icon", "ds-scroll-area-header"]
     },
     "Gemini": {
-      "final_answer_patterns": ["model-response", "message-content"],
+      "final_answer_patterns": ["model-response", "message-content", "clipboard-copy"],
       "ignore_patterns": ["copy", "regenerate", "share", "thumb", "citation", "source", "draft"]
     },
     "ChatGPT": {
-      "final_answer_patterns": ["markdown", "prosemirror"],
+      "final_answer_patterns": ["markdown", "prosemirror", "clipboard-copy"],
       "ignore_patterns": ["copy", "read aloud", "good response", "edit message", "timestamp"]
     },
     "Devin": {
-      "final_answer_patterns": ["slate", "markdown"],
+      "final_answer_patterns": ["slate", "markdown", "clipboard-copy"],
       "ignore_patterns": ["copy", "good response", "timestamp"]
     },
     "Antigravity": {
-      "final_answer_patterns": ["lexical", "prosemirror", "chat-response"],
+      "final_answer_patterns": ["lexical", "prosemirror", "chat-response", "clipboard-copy"],
       "ignore_patterns": ["copy", "timestamp", "tool", "execut"]
     }
   }

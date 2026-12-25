@@ -11,7 +11,34 @@
       "[class*='copy' i]",
       "[class*='timestamp' i]",
       "[class*='toolbar' i]"
-    ]
+    ],
+    "use_ax_tree": false,
+    "ax_message_roles": [
+      "paragraph",
+      "StaticText",
+      "text"
+    ],
+    "ax_ignore_roles": [
+      "button",
+      "toolbar",
+      "banner",
+      "navigation",
+      "complementary",
+      "alert"
+    ],
+    "ax_ignore_names": [
+      "Stop generating",
+      "Stop",
+      "Copy",
+      "Regenerate",
+      "Share",
+      "Good response",
+      "Read aloud",
+      "Edit",
+      "Timestamp"
+    ],
+    "ax_container_hint": "",
+    "ax_min_chars": 20
   },
   "deepseek": {
     "input_box": "#chat-input",
@@ -25,7 +52,34 @@
       "[class*='copy' i]",
       "[class*='timestamp' i]",
       "[class*='toolbar' i]"
-    ]
+    ],
+    "use_ax_tree": false,
+    "ax_message_roles": [
+      "paragraph",
+      "StaticText",
+      "text"
+    ],
+    "ax_ignore_roles": [
+      "button",
+      "toolbar",
+      "banner",
+      "navigation",
+      "complementary",
+      "alert"
+    ],
+    "ax_ignore_names": [
+      "Stop generating",
+      "Stop",
+      "Copy",
+      "Regenerate",
+      "Share",
+      "Good response",
+      "Read aloud",
+      "Edit",
+      "Timestamp"
+    ],
+    "ax_container_hint": "",
+    "ax_min_chars": 20
   },
   "gemini": {
     "input_box": "rich-textarea div[contenteditable='true'], .ql-editor[contenteditable='true'], div[contenteditable='true']",
@@ -43,6 +97,33 @@
       "[class*='citation' i]",
       "[class*='source' i]",
       "[class*='draft' i]"
-    ]
+    ],
+    "use_ax_tree": false,
+    "ax_message_roles": [
+      "paragraph",
+      "StaticText",
+      "text"
+    ],
+    "ax_ignore_roles": [
+      "button",
+      "toolbar",
+      "banner",
+      "navigation",
+      "complementary",
+      "alert"
+    ],
+    "ax_ignore_names": [
+      "Stop generating",
+      "Stop",
+      "Copy",
+      "Regenerate",
+      "Share",
+      "Good response",
+      "Read aloud",
+      "Edit",
+      "Timestamp"
+    ],
+    "ax_container_hint": "",
+    "ax_min_chars": 20
   }
 }

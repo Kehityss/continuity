@@ -1,10 +1,20 @@
 {
   "manifest_version": 3,
   "name": "AI-Continuity Relay",
-  "version": "0.4.2",
-  "icons": {"16":"icon16.png","32":"icon32.png","128":"icon128.png"},
+  "version": "0.5.0",
+  "icons": {
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "128": "icon128.png"
+  },
   "description": "Preview and send a reply between Devin, DeepSeek and Gemini chats.",
-  "permissions": ["tabs", "scripting", "storage", "alarms"],
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms",
+    "debugger"
+  ],
   "host_permissions": [
     "https://*.devin.ai/*",
     "https://chat.deepseek.com/*",
@@ -15,27 +25,53 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://app.devin.ai/*"],
-      "js": ["content-devin.js", "content-common.js"],
-      "css": ["overlay.css"],
+      "matches": [
+        "https://app.devin.ai/*"
+      ],
+      "js": [
+        "content-devin.js",
+        "extractors.js",
+        "content-common.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://chat.deepseek.com/*"],
-      "js": ["content-deepseek.js", "content-common.js"],
-      "css": ["overlay.css"],
+      "matches": [
+        "https://chat.deepseek.com/*"
+      ],
+      "js": [
+        "content-deepseek.js",
+        "extractors.js",
+        "content-common.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://gemini.google.com/*"],
-      "js": ["content-gemini.js", "content-common.js"],
-      "css": ["overlay.css"],
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content-gemini.js",
+        "extractors.js",
+        "content-common.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
       "run_at": "document_idle"
     }
   ],
   "web_accessible_resources": [
     {
-      "resources": ["selectors.json"],
+      "resources": [
+        "selectors.json"
+      ],
       "matches": [
         "https://app.devin.ai/*",
         "https://chat.deepseek.com/*",
@@ -45,6 +81,6 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "AI Continuity · Share a reply"
+    "default_title": "AI Continuity \u00b7 Share a reply"
   }
 }

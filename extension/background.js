@@ -1,5 +1,9 @@
 'use strict';
 
+// AX-tree extraction lives in ax-extract.js (chrome.debugger is only
+// available in the service worker, not content scripts).
+try { importScripts('ax-extract.js'); } catch (e) { /* AX unavailable */ }
+
 const SITE_PATTERNS = {
   devin: ['https://app.devin.ai/*'],
   deepseek: ['https://chat.deepseek.com/*'],
@@ -185,6 +189,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } catch (e) { /* site not queryable — skip */ }
       }
       sendResponse({ ok: true, targets });
+    })();
+    return true;
+  }
+
+  // Content script asks for AX-tree extraction on ITS OWN tab only —
+  // sender.tab.id is authoritative; any tabId in the payload is ignored.
+  if (msg.type === 'aicont-ax-extract') {
+    (async () => {
+      const tab = sender.tab;
+      if (!tab || !tab.id || !globalThis.AICONT_AX) {
+        sendResponse({ ok: false, error: 'ax_unavailable' });
+        return;
+      }
+      try {
+        const res = await globalThis.AICONT_AX.extract(tab.id, msg.spec || {});
+        sendResponse(res);
+      } catch (e) {
+        sendResponse({ ok: false, error: 'ax_unavailable',
+                       detail: String(e && e.message ? e.message : e).slice(0, 120) });
+      }
     })();
     return true;
   }

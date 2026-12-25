@@ -296,11 +296,90 @@ internal static class Bridge {
         }
     }
 
+    // ---- snapshot -> ref -> generation candidate source ----
+    // Mirrors the desktop-MCP contract: one bounded UIA walk becomes a
+    // flat Snapshot with w<gen>e<n> refs; SmartExtract.Pick still decides
+    // what is the final answer. Snapshot.cs is UIA-free and unit-tested.
+    static int snapGeneration;
+    static Snapshot lastSnapshot;
+    const int SNAP_BUDGET = 1500;
+    const int SNAP_MAX_DEPTH = 24;
+
+    static string RoleName(C type) {
+        var n = type.ProgrammaticName ?? "";
+        return n.StartsWith("ControlType.") ? n.Substring(12) : n;
+    }
+
+    static RawNode UiaRaw(E el, int depth, ref int used) {
+        if (el == null || depth > SNAP_MAX_DEPTH || used >= SNAP_BUDGET + 200)
+            return null;
+        used++;
+        var raw = new RawNode {
+            Role = RoleName(el.Current.ControlType),
+            Name = el.Current.Name ?? "",
+            ClassName = el.Current.ClassName ?? "",
+        };
+        object pat;
+        // ValuePattern only — TextPattern on containers would duplicate
+        // whole subtrees into every ancestor.
+        if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pat))
+            raw.Value = ((ValuePattern)pat).Current.Value ?? "";
+        if (!el.Current.IsEnabled) raw.State.Add("disabled");
+        if (el.Current.IsOffscreen) raw.State.Add("offscreen");
+        if (el.Current.HasKeyboardFocus) raw.State.Add("focused");
+        var walker = TreeWalker.ControlViewWalker;
+        for (var kid = walker.GetFirstChild(el); kid != null;
+             kid = walker.GetNextSibling(kid)) {
+            var child = UiaRaw(kid, depth + 1, ref used);
+            if (child != null) raw.Children.Add(child);
+        }
+        return raw;
+    }
+
+    static Snapshot SnapshotChat(E root) {
+        int used = 0;
+        var raw = UiaRaw(root, 0, ref used);
+        var snap = Snapshot.Build(raw, SNAP_BUDGET, ++snapGeneration);
+        lastSnapshot = snap;
+        return snap;
+    }
+
+    // Container roles never carry reply text; skip them so a Document's
+    // aggregate value cannot out-vote the real message leaves.
+    static readonly HashSet<string> SNAP_SKIP_ROLES = new HashSet<string>(
+        StringComparer.OrdinalIgnoreCase) {
+        "Document", "Edit", "Window", "Pane", "Group", "Browser", "Chrome",
+    };
+
+    static List<ReplyCandidate> SnapshotCandidates(Snapshot snap) {
+        var list = new List<ReplyCandidate>();
+        if (snap == null) return list;
+        var hasKids = new HashSet<string>();
+        foreach (var n in snap.Nodes)
+            if (n.ParentRef != "") hasKids.Add(n.ParentRef);
+        foreach (var n in snap.Nodes) {
+            if (SNAP_SKIP_ROLES.Contains(n.Role)) continue;
+            string text = null;
+            if (!String.IsNullOrEmpty(n.Value)) text = n.Value;
+            else if (!String.IsNullOrEmpty(n.Name) && !hasKids.Contains(n.Ref))
+                text = n.Name;
+            if (String.IsNullOrEmpty(text)) continue;
+            if (text.Length > 50000) text = text.Substring(0, 50000);
+            list.Add(new ReplyCandidate {
+                Name = n.Name ?? "", ClassName = n.ClassName ?? "",
+                Kind = "uia:" + n.Role, Text = text });
+        }
+        return list;
+    }
+
     // Collect candidate reply blocks for SmartExtract.Pick.
-    // DeepSeek: every assistant ds-message block (text via TextPattern).
-    // Other apps: the app's own Copy button -> clipboard (existing path).
+    // Every call first records a UIA snapshot (stats + fallback
+    // candidates). DeepSeek keeps its proven ds-message/TextPattern
+    // path; other apps prefer the app's own Copy button, with snapshot
+    // candidates as the fallback pool — Pick decides, fail-safe.
     static async Task<List<ReplyCandidate>> ReplyCandidates(E root,IntPtr source,string site){
-        var list=new List<ReplyCandidate>();
+        var snap = SnapshotChat(root);
+        var list = SnapshotCandidates(snap);
         if(site=="DeepSeek"){
             object pattern;
             bool has=root.TryGetCurrentPattern(TextPattern.Pattern,out pattern);
@@ -314,17 +393,21 @@ internal static class Bridge {
             return list;
         }
         var copy=ReplyButton(root,site);
-        if(copy==null || GetForegroundWindow()!=source || Identify(source)!=site)
+        if(copy!=null && GetForegroundWindow()==source && Identify(source)==site){
+            try {
+                uint before=GetClipboardSequenceNumber();
+                ((InvokePattern)copy.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+                for(int i=0;i<25 && before==GetClipboardSequenceNumber();i++) await Task.Delay(40);
+                if(before!=GetClipboardSequenceNumber() && Pid(GetClipboardOwner())==Pid(source)){
+                    string reply=ReadClipboard(GetClipboardSequenceNumber());
+                    list.Add(new ReplyCandidate{
+                        Name="clipboard reply",ClassName=copy.Current.ClassName??"",
+                        Kind="clipboard-copy",Text=reply});
+                }
+            } catch { /* snapshot candidates remain */ }
+        }
+        if(list.Count==0)
             throw new Exception("No finished reply detected. Try Prompt.");
-        uint before=GetClipboardSequenceNumber();
-        ((InvokePattern)copy.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
-        for(int i=0;i<25 && before==GetClipboardSequenceNumber();i++) await Task.Delay(40);
-        if(before==GetClipboardSequenceNumber() || Pid(GetClipboardOwner())!=Pid(source))
-            throw new Exception("Could not confirm the copied reply.");
-        string reply=ReadClipboard(GetClipboardSequenceNumber());
-        list.Add(new ReplyCandidate{
-            Name=copy.Current.Name??"",ClassName=copy.Current.ClassName??"",
-            Kind="clipboard-copy",Text=reply});
         return list;
     }
 
@@ -340,6 +423,9 @@ internal static class Bridge {
         var sb=new System.Text.StringBuilder();
         sb.AppendLine("Site: "+site+(generating?"  [stop button visible — still generating]":""));
         sb.AppendLine("Candidates: "+candidates.Count);
+        if(lastSnapshot!=null)
+            sb.AppendLine("Snapshot: "+lastSnapshot.Nodes.Count+" nodes, gen "+
+                lastSnapshot.Generation+(lastSnapshot.Partial?", PARTIAL":""));
         if(result.Ok){
             sb.AppendLine("PICKED: "+result.Picked);
             sb.AppendLine("---");
@@ -353,8 +439,16 @@ internal static class Bridge {
             foreach(var n in result.Notes) sb.AppendLine(n);
         }
         if(result.Filtered.Count>0){
-            sb.AppendLine("--- filtered out ---");
-            foreach(var f in result.Filtered) sb.AppendLine(f);
+            sb.AppendLine("--- filtered out ("+result.Filtered.Count+") ---");
+            var byReason=new Dictionary<string,int>();
+            foreach(var f in result.Filtered){
+                var reason=f.Contains(" — ")?f.Substring(f.LastIndexOf(" — ")+3):"other";
+                int n; byReason[reason]=byReason.TryGetValue(reason,out n)?n+1:1;
+            }
+            foreach(var kv in byReason.OrderByDescending(k=>k.Value))
+                sb.AppendLine("  "+kv.Value+" × "+kv.Key);
+            foreach(var f in result.Filtered.GetRange(0,Math.Min(15,result.Filtered.Count)))
+                sb.AppendLine("  "+f);
         }
         return sb.ToString();
     }

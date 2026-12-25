@@ -11,6 +11,11 @@ internal static class TransferChecks {
         if(!condition) throw new Exception("Failed: "+name);
         passed++;
     }
+    static RawNode MkNode(string role,string name,string value,params RawNode[] kids){
+        var n=new RawNode{Role=role,Name=name,Value=value};
+        if(kids!=null) n.Children.AddRange(kids);
+        return n;
+    }
     static string Source(string mode,string selection,string copy,string draft){
         return Transfer.Choose(mode,()=>selection,()=>copy,()=>draft,
             ()=>Task.FromResult("answer"),s=>{}).GetAwaiter().GetResult();
@@ -161,6 +166,61 @@ internal static class TransferChecks {
             candK("x","other","","ccc"+longText),
             candK("y","final-block","","ddd"+longText)},loaded);
         Assert(res.Ok && res.Picked.Contains("final-block"),"app final pattern wins");
+
+        // ---- snapshot -> ref -> generation checks (in-memory fakes) ----
+        var tree=MkNode("Window","chat","",
+            MkNode("Group","thread","",
+                MkNode("Text","user msg",""),
+                MkNode("Group","answer","",
+                    MkNode("Text","thinking","Let me think "+longText),
+                    MkNode("Button","Copy",""),
+                    MkNode("Text","final","The answer is "+longText))));
+        var snap1=Snapshot.Build(tree,500,7);
+        Assert(snap1.Generation==7 && snap1.Nodes.Count>0,"snapshot built");
+        Assert(!snap1.Partial,"full snapshot not partial");
+        var r1=snap1.Nodes.First(n=>n.Name=="final").Ref;
+        Assert(r1.StartsWith("w7e"),"ref embeds generation");
+        SnapNode resolved; string err;
+        Assert(snap1.TryResolve(r1,out resolved,out err) && resolved.Name=="final","ref resolves");
+        // rebuild bumps generation -> old ref is stale, never re-resolved
+        var snap2=Snapshot.Build(tree,500,8);
+        Assert(snap2.Generation==8,"generation bumps on rebuild");
+        Assert(!snap2.TryResolve(r1,out resolved,out err) && err=="stale_ref","stale ref rejected");
+        // scoped drill-down keeps generation + parent refs valid
+        var sub=MkNode("Group","answer2","",MkNode("Text","final2","new text "+longText));
+        var rootRef=snap2.Nodes.First(n=>n.Name=="answer").Ref;
+        Assert(snap2.Scope(sub,rootRef,out err),"scope accepted");
+        Assert(snap2.Generation==8,"scope keeps generation");
+        Assert(snap2.Find(rootRef)==null,"old subtree root dropped");
+        var survivor=snap2.Nodes.FirstOrDefault(n=>n.Name=="user msg");
+        Assert(survivor!=null,"sibling refs survive scope");
+        Assert(snap2.TryResolve(survivor.Ref,out resolved,out err),"survivor ref still valid");
+        var newNode=snap2.Nodes.First(n=>n.Name=="final2");
+        Assert(snap2.TryResolve(newNode.Ref,out resolved,out err),"new drill ref resolves");
+        // budget cut -> PARTIAL + truncation marker
+        var wide=MkNode("Group","wide","",
+            MkNode("Text","a","1"),MkNode("Text","b","2"),MkNode("Text","c","3"),
+            MkNode("Text","d","4"),MkNode("Text","e","5"));
+        var tight=Snapshot.Build(wide,3,1);
+        Assert(tight.Partial,"budget cut marks PARTIAL");
+        var cut=tight.Nodes.FirstOrDefault(n=>n.Truncated);
+        Assert(cut!=null && cut.OmittedChildren>0,"truncated node counted");
+        Assert(cut.DisplayName.Contains("truncated"),"truncation marker present");
+        // empty snapshot -> confidence failure path (Pick gets no candidates)
+        var emptyRes=SmartExtract.Pick("ChatGPT",new List<ReplyCandidate>(),rules);
+        Assert(!emptyRes.Ok,"empty candidates abort");
+        // role/name filtering drops chrome candidates
+        var chrome=new List<ReplyCandidate>{
+            candK("Copy","btn","uia:Button","Copy"),
+            candK("Copy","x","uia:Text","Copy"),
+            candK("reply","","uia:Text",longText)};
+        var filt=SmartExtract.Pick("ChatGPT",chrome,ExtractionRules.Default);
+        Assert(filt.Ok && filt.Text==longText,"chrome filtered, reply kept");
+        Assert(filt.Filtered.Count>=2,"chrome rows reported");
+        // diff: cross-generation rebuild -> everything is added+removed
+        var d=snap2.Diff(snap1);
+        Assert(d.Added.Count==snap2.Nodes.Count && d.Removed.Count==snap1.Nodes.Count,
+            "diff reports added/removed across generations");
 
         Console.WriteLine(passed+" checks passed. No live sends.");
     }

@@ -34,6 +34,8 @@ internal sealed class ExtractionResult {
 internal sealed class AppRules {
     public List<string> FinalAnswerPatterns;
     public List<string> IgnorePatterns;
+    public List<string> IgnoreRoles;
+    public List<string> IgnoreNames;
     public List<string> IntermediateMarkers;
     public int? MinChars;
 }
@@ -45,6 +47,8 @@ internal sealed class ExtractionRules {
     public int StablePolls = 2;
     public List<string> IntermediateMarkers = new List<string>();
     public List<string> IgnorePatterns = new List<string>();
+    public List<string> IgnoreRoles = new List<string>();
+    public List<string> IgnoreNames = new List<string>();
     public List<string> FinalAnswerPatterns = new List<string>();
     public readonly Dictionary<string, AppRules> Apps =
         new Dictionary<string, AppRules>(StringComparer.OrdinalIgnoreCase);
@@ -67,6 +71,23 @@ internal sealed class ExtractionRules {
             @"trace", @"spinner", @"copied", @"timestamp", @"you said",
             @"assistant said", @"sidebar", @"tip", @"draft", @"regenerate",
             @"share", @"thumb", @"citation", @"source"
+        };
+        // UIA/AX role names that are chrome, never message content.
+        r.IgnoreRoles = new List<string> {
+            @"button", @"toolbar", @"menu", @"menubar", @"menuitem", @"tab",
+            @"tabitem", @"hyperlink", @"image", @"scrollbar", @"statusbar",
+            @"titlebar", @"thumb", @"splitbutton", @"combobox", @"list",
+            @"listitem", @"tree", @"treeitem", @"progressbar", @"animation",
+            @"pager", @"header", @"footer", @"tooltip", @"appbar"
+        };
+        // Short UI labels that mark chrome. Only applied to candidate
+        // names <= 60 chars so a real reply that happens to start with
+        // "Copy this file..." is not filtered.
+        r.IgnoreNames = new List<string> {
+            "copy", "stop generating", "stop", "regenerate", "share",
+            "good response", "read aloud", "edit", "timestamp",
+            "new chat", "search", "settings", "upgrade", "you said",
+            "assistant said"
         };
         r.FinalAnswerPatterns = new List<string>(); // none by default
         r.Apps["DeepSeek"] = new AppRules {
@@ -95,6 +116,8 @@ internal sealed class ExtractionRules {
         ApplyScalars(r, top);
         r.IntermediateMarkers = MergeList(r.IntermediateMarkers, ListOf(top, "intermediate_markers"));
         r.IgnorePatterns = MergeList(r.IgnorePatterns, ListOf(top, "ignore_patterns"));
+        r.IgnoreRoles = MergeList(r.IgnoreRoles, ListOf(top, "ignore_roles"));
+        r.IgnoreNames = MergeList(r.IgnoreNames, ListOf(top, "ignore_names"));
         r.FinalAnswerPatterns = MergeList(r.FinalAnswerPatterns, ListOf(top, "final_answer_patterns"));
 
         var apps = AsDict(root, "apps");
@@ -104,6 +127,8 @@ internal sealed class ExtractionRules {
                 var ad = AsDict(apps, kv.Key);
                 app.FinalAnswerPatterns = ListOf(ad, "final_answer_patterns");
                 app.IgnorePatterns = ListOf(ad, "ignore_patterns");
+                app.IgnoreRoles = ListOf(ad, "ignore_roles");
+                app.IgnoreNames = ListOf(ad, "ignore_names");
                 app.IntermediateMarkers = ListOf(ad, "intermediate_markers");
                 var mc = IntOf(ad, "min_chars");
                 app.MinChars = mc;
@@ -233,6 +258,8 @@ internal static class SmartExtract {
         var ignores = Combine(app != null ? app.IgnorePatterns : null, rules.IgnorePatterns);
         var finals = Combine(app != null ? app.FinalAnswerPatterns : null, rules.FinalAnswerPatterns);
         var markers = Combine(app != null ? app.IntermediateMarkers : null, rules.IntermediateMarkers);
+        var ignoreRoles = Combine(app != null ? app.IgnoreRoles : null, rules.IgnoreRoles);
+        var ignoreNames = Combine(app != null ? app.IgnoreNames : null, rules.IgnoreNames);
         int minChars = app != null && app.MinChars.HasValue ? app.MinChars.Value : rules.MinChars;
 
         var kept = new List<ReplyCandidate>();
@@ -242,6 +269,18 @@ internal static class SmartExtract {
             // contains words like "copy". Ignore patterns target message
             // chrome, so they must not filter this candidate.
             if (c.Kind == "clipboard-copy") { kept.Add(c); continue; }
+            // Role/name ignores target UI chrome (snapshot candidates):
+            // buttons, toolbars, labels. Name ignores only fire on short
+            // names so real reply text is never eaten.
+            if (MatchAny(ignoreRoles, c.Kind ?? "")) {
+                res.Filtered.Add(c.Describe() + " — ignore_role");
+                continue;
+            }
+            var cName = c.Name ?? "";
+            if (cName.Length <= 60 && MatchAny(ignoreNames, cName)) {
+                res.Filtered.Add(c.Describe() + " — ignore_name");
+                continue;
+            }
             var hay = (c.Name ?? "") + " " + (c.ClassName ?? "") + " " + (c.Kind ?? "");
             if (MatchAny(ignores, hay)) {
                 res.Filtered.Add(c.Describe() + " — ignore pattern");

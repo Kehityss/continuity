@@ -661,6 +661,27 @@ See
 `extension/README.md` for install and selector-maintenance notes; it
 is ToS-risky and selector-fragile by nature.
 
+### AX-tree extraction (opt-in)
+
+The extension can also read the latest reply through the Chrome
+DevTools Protocol Accessibility tree instead of CSS selectors — the
+same snapshot model used by chrome-devtools-mcp. It is **off by
+default**: set `"use_ax_tree": true` per site in `selectors.json` (or
+the popup's selector editor). While attached, Chrome shows its
+"Chrome is debugging this tab" banner; the debugger detaches
+immediately after each extraction. Optional per-site knobs:
+`ax_message_roles`, `ax_ignore_roles`, `ax_ignore_names`,
+`ax_container_hint`, `ax_min_chars`.
+
+Extraction order per send: **extractor registry → AX tree → CSS
+selector**. The registry (`extension/extractors.js`, the Obsidian
+Clipper `_conversation.ts` pattern) runs curated per-host extractors
+over a DOMParser snapshot clone — never the live document. AX failure
+(`ax_unavailable`) or low confidence (`ax_ambiguous`: empty, <20
+chars, duplicate last blocks, intermediate markers) falls back to the
+selector path with a non-fatal status warning. Every path ends in the
+same trim / zero-width / newline-collapse / 50k-cap cleanup.
+
 ### Packaging the extension
 
 ```powershell
@@ -686,7 +707,45 @@ Automation plus the clipboard (no DOM selectors). Its Reply tier uses
 smart extraction: it waits for the answer to finish streaming, filters
 thinking/tool/UI chrome through `desktop/extraction_rules.json`, and
 refuses to send when it cannot confidently identify the final answer.
+Its reply candidates come from a snapshot→ref→generation model
+(`desktop/Snapshot.cs`, the same contract Windows desktop MCP servers
+use): every capture is a bounded UIA walk flattened into
+`w<gen>e<n>` refs, rebuilds bump the generation so stale refs are
+rejected rather than re-resolved, `root_ref` drill-downs re-observe
+one subtree without invalidating siblings, budget cuts mark the
+capture PARTIAL with "[truncated — N children, not all shown]"
+markers, and `Diff` reports added/changed/removed nodes. UIA
+patterns are tried before the SendInput fallback, unchanged.
 Build with `scripts\build_overlay.ps1`; see `desktop/README.md`.
+
+## MCP server (aicont/mcp_server.py)
+
+`aicont` exposes its task queue as MCP tools over stdio — any
+MCP-capable agent can drive it with no extra dependencies:
+
+```json
+{"mcpServers": {"ai-continuity": {"command": "python",
+  "args": ["-B", "-m", "aicont.mcp_server", "--db", "C:/path/aicont.db"]}}}
+```
+
+Line-delimited JSON-RPC 2.0; `--db` or `AICONT_DB` selects the
+database (per-user default otherwise). Tools: `submit_task`,
+`get_task`, `list_tasks`, `run_once`, `approve_task`, `reject_task`,
+`usage`. `get_task`/`list_tasks`/`usage` are read-only and never
+claim; `run_once` is the only tool that executes work (same path as
+`run --once`). Bad arguments return `-32602` naming the field and the
+fix; unknown tools return `-32601`.
+
+## Design lineage
+
+Three upstream projects informed this pass: **obsidian-clipper**
+(conversation extractor registry, DOMParser snapshot instead of live
+DOM, lazy-loading discipline), **chrome-devtools-mcp** (snapshot→uid
+refs, self-healing errors, progressive disclosure), and Windows
+desktop MCP servers (scoped snapshots, root_ref drill-down,
+stale-ref rejection, PARTIAL markers, diff deltas). The shared
+principle: never act on a stale or ambiguous view of the UI —
+snapshot, reference, verify, then act once.
 
 ## Remaining gaps
 
