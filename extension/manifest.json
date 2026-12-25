@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "AI-Continuity Relay",
+  "version": "0.1.0",
+  "description": "One-press relay between a Devin chat tab and a DeepSeek chat tab.",
+  "permissions": ["tabs", "scripting", "storage"],
+  "host_permissions": [
+    "https://*.devin.ai/*",
+    "https://chat.deepseek.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://app.devin.ai/*"],
+      "js": ["content-devin.js", "content-common.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://chat.deepseek.com/*"],
+      "js": ["content-deepseek.js", "content-common.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["selectors.json"],
+      "matches": ["https://app.devin.ai/*", "https://chat.deepseek.com/*"]
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AI-Continuity Relay settings"
+  }
+}

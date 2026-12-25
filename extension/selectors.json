@@ -1,0 +1,30 @@
+{
+  "devin": {
+    "input_box": "[contenteditable='true'], textarea",
+    "send_button": "button[aria-label*='Send' i], button[type='submit'], [class*='send' i]",
+    "last_assistant_message": "[data-role='assistant'], [class*='assistant' i], [class*='markdown' i]",
+    "stop_generating": "button[aria-label*='Stop' i], [class*='stop' i]",
+    "noise_selectors": [
+      "button",
+      "svg",
+      "time",
+      "[class*='copy' i]",
+      "[class*='timestamp' i]",
+      "[class*='toolbar' i]"
+    ]
+  },
+  "deepseek": {
+    "input_box": "#chat-input",
+    "send_button": "[class*='send' i], button[aria-label*='Send' i], .ds-icon-button",
+    "last_assistant_message": ".ds-markdown, [class*='markdown' i]",
+    "stop_generating": "[class*='stop' i], button[aria-label*='Stop' i]",
+    "noise_selectors": [
+      "button",
+      "svg",
+      "time",
+      "[class*='copy' i]",
+      "[class*='timestamp' i]",
+      "[class*='toolbar' i]"
+    ]
+  }
+}

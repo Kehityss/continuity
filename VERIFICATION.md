@@ -359,6 +359,43 @@ numbered migration runner. No behavior change on the happy path.
 - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
   **150 tests, all pass, 0 skips** (~8.3s).
 
+## Browser-extension addendum (extension-v0.1.0)
+
+`extension/` adds a standalone MV3 Chrome extension ("AI-Continuity
+Relay") that relays the last assistant message between a Devin tab
+(app.devin.ai) and a DeepSeek tab (chat.deepseek.com) with one button
+press per direction. It is browser tooling only — **zero changes to
+`aicont/` Python code, zero changes to the test suite**.
+
+- Files: `manifest.json` (MV3; `tabs`/`scripting`/`storage`; host
+  permissions for the two chat origins; per-site content scripts;
+  background service worker; settings-only popup),
+  `selectors.json` (runtime-loaded defaults, overridable via
+  `chrome.storage.local` — editable without rebuild),
+  `overlay.css`, `content-devin.js`/`content-deepseek.js` (site
+  shims), `content-common.js` (shared extract/paste/overlay logic),
+  `background.js` (orchestrator: find most-recently-active target tab,
+  relay, switch focus, report status), `popup.html`/`popup.js`.
+- Strict extraction: last match of `last_assistant_message`
+  `textContent` only; `noise_selectors` stripped from a clone;
+  zero-width strip, newline collapse, 50k cap with truncation marker;
+  empty → error, nothing sent.
+- Strict paste: exact value/textContent set + bubbling `input`/`change`
+  events; 100ms settle; send button polled up to 2s; disabled →
+  `send_button_disabled`, aborts without switching tabs.
+- Error states surface on the overlay status line; overlay is
+  `pointer-events:none` except buttons/grip so it never blocks chat.
+- **Not automated-testable here**: Chrome DOM behavior cannot be
+  unit-tested in this environment. Verification is operator manual
+  test only (Load unpacked → open both chats → press the button).
+  JS syntax checked with `node --check`.
+- Python suite unchanged and still green (counts below).
+
+- `python -m unittest discover -s tests` → **150 tests, 149 pass,
+  1 opt-in Ollama skip, 0 failures**.
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **150 tests, all pass, 0 skips**.
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama
