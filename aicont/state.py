@@ -43,23 +43,40 @@ CREATE TABLE IF NOT EXISTS tasks (
     id               TEXT PRIMARY KEY,
     goal             TEXT NOT NULL,
     status           TEXT NOT NULL DEFAULT 'pending',
-    -- pending | running | waiting | done | failed
+    -- pending | running | waiting | done | failed | awaiting_approval | handoff
     current_step     INTEGER NOT NULL DEFAULT 0,
     attempts         INTEGER NOT NULL DEFAULT 0,
     next_retry_at    REAL NOT NULL DEFAULT 0,
     last_error       TEXT,
     created_at       REAL NOT NULL,
-    updated_at       REAL NOT NULL
+    updated_at       REAL NOT NULL,
+    lease_owner      TEXT,
+    lease_epoch      INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at REAL,
+    route            TEXT NOT NULL DEFAULT 'legacy',
+    context          TEXT NOT NULL DEFAULT '',
+    handoff_to       TEXT,
+    complexity       TEXT NOT NULL DEFAULT 'simple',
+    contended_count  INTEGER NOT NULL DEFAULT 0,
+    role             TEXT,
+    parent_id        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS steps (
-    task_id   TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    idx       INTEGER NOT NULL,
-    prompt    TEXT NOT NULL,
-    output    TEXT,
-    provider  TEXT,
-    status    TEXT NOT NULL DEFAULT 'pending',  -- pending | done | failed
-    attempts  INTEGER NOT NULL DEFAULT 0,
+    task_id          TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    idx              INTEGER NOT NULL,
+    prompt           TEXT NOT NULL,
+    output           TEXT,
+    provider         TEXT,
+    status           TEXT NOT NULL DEFAULT 'pending',  -- pending | done | failed | skipped
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    needs_approval   INTEGER NOT NULL DEFAULT 0,
+    approved         INTEGER NOT NULL DEFAULT 0,
+    validate_spec    TEXT NOT NULL DEFAULT '',
+    validate_retries INTEGER NOT NULL DEFAULT 0,
+    validate_error   TEXT,
+    depends_on       TEXT,
+    is_join          INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id, idx)
 );
 
@@ -98,9 +115,17 @@ CREATE TABLE IF NOT EXISTS profiles (
     max_validate_retries  INTEGER,
     notes                 TEXT
 );
+
+-- Schema bookkeeping: meta.schema_version is the stamped level.
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
-# Applied idempotently to existing databases.
+# Column DDL applied by the numbered migrations below (and inlined in
+# SCHEMA for fresh databases). Kept as the single source of column
+# definitions so CREATE TABLE and ALTER TABLE never drift apart.
 TASK_COLUMNS = {
     "lease_owner": "TEXT",
     "lease_epoch": "INTEGER NOT NULL DEFAULT 0",
@@ -135,7 +160,7 @@ STEP_DONE = "done"
 STEP_FAILED = "failed"
 STEP_SKIPPED = "skipped"
 
-# Applied idempotently to existing steps tables.
+# Column DDL applied by the numbered migrations below (see TASK_COLUMNS).
 STEP_COLUMNS = {
     "needs_approval": "INTEGER NOT NULL DEFAULT 0",
     "approved": "INTEGER NOT NULL DEFAULT 0",
@@ -145,6 +170,147 @@ STEP_COLUMNS = {
     "depends_on": "TEXT",
     "is_join": "INTEGER NOT NULL DEFAULT 0",
 }
+
+
+# -- numbered migrations -------------------------------------------------
+#
+# Ordered (version, name, signature, apply). Each apply is idempotent and
+# runs inside one transaction together with the schema_version bump, so
+# a failure rolls back cleanly. The signature describes what a database
+# at that version contains; it is used only to *detect* the starting
+# version of databases that predate meta stamping — never to skip work
+# on a stamped database.
+#
+# Version map (release that introduced the shape):
+#   v1  leases/routing/context columns      (pre-v0.4)
+#   v2  approval-gate step columns          (v0.4.0)
+#   v3  output-validation step columns      (v0.5.x)
+#   v4  contention metric column            (v0.6.0)
+#   v5  dependency-gating column            (v0.7.0)
+#   v6  role column + profiles table        (v0.8.0)
+#   v7  fan-out parent_id + is_join         (v0.9.0)
+
+
+def _add_column(conn: sqlite3.Connection, table: str, name: str,
+                ddl: str) -> None:
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if name not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
+def _apply_columns(table: str, names: tuple):
+    def apply(conn: sqlite3.Connection) -> None:
+        source = TASK_COLUMNS if table == "tasks" else STEP_COLUMNS
+        for name in names:
+            _add_column(conn, table, name, source[name])
+    return apply
+
+
+def _apply_v6_profiles(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "tasks", "role", TASK_COLUMNS["role"])
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS profiles ("
+        " role TEXT PRIMARY KEY, route TEXT, validate_spec TEXT,"
+        " max_validate_retries INTEGER, notes TEXT)"
+    )
+
+
+def _apply_v7_fanout(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "tasks", "parent_id", TASK_COLUMNS["parent_id"])
+    _add_column(conn, "steps", "is_join", STEP_COLUMNS["is_join"])
+
+
+_M1 = ("lease_owner", "lease_epoch", "lease_expires_at", "route",
+       "context", "handoff_to", "complexity")
+_M2 = ("needs_approval", "approved")
+_M3 = ("validate_spec", "validate_retries", "validate_error")
+
+MIGRATIONS = [
+    (1, "lease-and-routing-columns",
+     tuple(("column", "tasks", c) for c in _M1),
+     _apply_columns("tasks", _M1)),
+    (2, "approval-gates",
+     tuple(("column", "steps", c) for c in _M2),
+     _apply_columns("steps", _M2)),
+    (3, "output-validation",
+     tuple(("column", "steps", c) for c in _M3),
+     _apply_columns("steps", _M3)),
+    (4, "contention-metrics",
+     (("column", "tasks", "contended_count"),),
+     _apply_columns("tasks", ("contended_count",))),
+    (5, "dependency-gating",
+     (("column", "steps", "depends_on"),),
+     _apply_columns("steps", ("depends_on",))),
+    (6, "roles-and-profiles",
+     (("column", "tasks", "role"), ("table", "profiles")),
+     _apply_v6_profiles),
+    (7, "fan-out-joins",
+     (("column", "tasks", "parent_id"), ("column", "steps", "is_join")),
+     _apply_v7_fanout),
+]
+
+CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+
+def _signature_present(conn: sqlite3.Connection, sig) -> bool:
+    for probe in sig:
+        if probe[0] == "column":
+            _, table, name = probe
+            cols = {r[1] for r in conn.execute(
+                f"PRAGMA table_info({table})")}
+            if name not in cols:
+                return False
+        else:
+            _, tname = probe
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = ?", (tname,)).fetchone()
+            if row is None:
+                return False
+    return True
+
+
+def detect_schema_version(conn: sqlite3.Connection) -> int:
+    """Highest migration whose signature is fully present, scanning
+    forward and stopping at the first gap. Used only for databases
+    that predate meta.schema_version stamping."""
+    version = 0
+    for v, _name, sig, _apply in MIGRATIONS:
+        if _signature_present(conn, sig):
+            version = v
+        else:
+            break
+    return version
+
+
+def schema_status(db_path) -> dict:
+    """Read-only view for the `schema` CLI: stamped (or detected)
+    version, the build's CURRENT_SCHEMA_VERSION, and pending
+    migrations — without opening a StateStore, so nothing migrates."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        has_meta = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'meta'"
+        ).fetchone()
+        stored = None
+        if has_meta:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            stored = int(row[0]) if row else None
+        detected = detect_schema_version(conn)
+        effective = stored if stored is not None else detected
+        return {
+            "schema_version": effective,
+            "detected_version": detected,
+            "stamped": stored is not None,
+            "current": CURRENT_SCHEMA_VERSION,
+            "pending": [name for v, name, _s, _a in MIGRATIONS
+                        if v > effective],
+        }
+    finally:
+        conn.close()
 
 
 class LeaseLostError(Exception):
@@ -196,20 +362,58 @@ class StateStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
+        try:
             self._migrate()
+        except Exception:
+            self._conn.close()
+            raise
+
+    def _set_schema_version(self, version: int) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value)"
+            " VALUES ('schema_version', ?)",
+            (str(version),),
+        )
 
     def _migrate(self) -> None:
-        for table, columns in (("tasks", TASK_COLUMNS), ("steps", STEP_COLUMNS)):
-            cols = {
-                r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")
-            }
-            for name, ddl in columns.items():
-                if name not in cols:
-                    self._conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"
-                    )
+        """Bring the database to CURRENT_SCHEMA_VERSION.
+
+        Stamped databases trust meta.schema_version; unstamped
+        (pre-versioning) databases are detected by column/table
+        signatures. Each pending migration — DDL plus version bump —
+        commits in its own transaction, so a failure leaves the DB at
+        the last good version with no partial columns."""
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if row is not None:
+            stored = int(row["value"])
+            if stored > CURRENT_SCHEMA_VERSION:
+                raise ValueError(
+                    f"database schema version {stored} is newer than this "
+                    f"build supports ({CURRENT_SCHEMA_VERSION}); "
+                    "upgrade aicont"
+                )
+            start = stored
+        else:
+            start = detect_schema_version(self._conn)
+            with self._conn:
+                self._set_schema_version(start)
+        for version, _name, _sig, apply in MIGRATIONS:
+            if version <= start:
+                continue
+            # Explicit BEGIN: sqlite3's implicit transaction handling
+            # would otherwise auto-commit before each ALTER TABLE, so a
+            # `with conn:` block alone cannot roll DDL back. BEGIN
+            # IMMEDIATE makes DDL + the version bump one transaction.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                apply(self._conn)
+                self._set_schema_version(version)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
 
     def close(self) -> None:
         self._conn.close()

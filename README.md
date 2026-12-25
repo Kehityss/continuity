@@ -1,4 +1,4 @@
-# AI-Continuity v0.10.0
+# AI-Continuity v0.11.0
 
 A zero-extra-cost, stdlib-only task continuity layer: durable task/checkpoint
 state, atomic cross-process claims with bounded leases and owner fencing,
@@ -622,7 +622,31 @@ tests/test_defaults.py    Default DB path, env precedence, path warnings
 tests/test_swarm.py       Roles, profiles, role-filtered claiming
 tests/test_fanout.py      Parent/child fan-out, join steps, nesting,
                           children-results context + truncation
+tests/test_migrations.py  Schema versioning, detection, rollback, guard
 ```
+
+## Schema and migrations
+
+The database schema is versioned by numbered forward migrations
+(`aicont/state.py`: `MIGRATIONS`, `CURRENT_SCHEMA_VERSION`). Every
+`StateStore` open stamps or reads `meta.schema_version`:
+
+- **Fresh databases** are created directly at the latest shape and
+  stamped — no migration replay.
+- **Older databases** (v0.1–v0.10, all the way back to the original
+  lease/route columns) are detected by column/table signatures and
+  forward-migrated on open. Every migration is idempotent; each runs
+  DDL + the version bump in one transaction, so a failure leaves the
+  DB at the last good version.
+- **Newer databases** (stamped above this build's
+  `CURRENT_SCHEMA_VERSION`) are refused with a clear error — the tool
+  never silently downgrades or ignores a newer schema; upgrade
+  `aicont` instead.
+
+`python -m aicont.cli schema --db $db` prints the DB's version, this
+build's version, and pending migrations without changing anything;
+`schema --apply` runs pending migrations deliberately (they also run
+implicitly on any open).
 
 ## Remaining gaps
 
@@ -639,8 +663,10 @@ tests/test_fanout.py      Parent/child fan-out, join steps, nesting,
 - No exactly-once side effects (see above) — no idempotency keys handed to
   providers.
 - `due_tasks` polling only; `run` is a foreground loop, no scheduler.
-- `aicont.db` plaintext (see Privacy warning); no schema versioning beyond
-  additive columns.
+- `aicont.db` plaintext (see Privacy warning). Schema is now
+  numbered forward migrations (`meta.schema_version`), but there is
+  still no destructive-migration story — dropped columns/tables are
+  never removed, only added.
 - Ollama live test requires the daemon and model pre-installed. Remote
   adapter tests use doubles. The public demo exercises configured providers.
 - Lease timing uses wall clock; large clock skew between machines sharing

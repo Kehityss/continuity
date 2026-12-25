@@ -322,6 +322,43 @@ the parent's prompt context:
 - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
   **142 tests, all pass, 0 skips** (~8.0s).
 
+## Schema-versioning addendum (v0.11.0)
+
+Technical-debt paydown: the ad-hoc additive-column pattern is now a
+numbered migration runner. No behavior change on the happy path.
+
+- `meta (key, value)` table; `meta.schema_version` is the stamped
+  level. `MIGRATIONS` is an ordered registry of 7 migrations covering
+  every additive change since v0.1 (leases/routing → approval →
+  validation → contention → depends_on → role/profiles →
+  parent_id/is_join); `CURRENT_SCHEMA_VERSION` exported.
+- Fresh DBs: SCHEMA now inlines the latest column set, so open creates
+  at v7 and stamps — zero replay. Pre-versioning DBs are detected by
+  column/table signatures (`detect_schema_version`) and forward-
+  migrated; every migration is idempotent.
+- Transaction safety: each migration's DDL + version bump runs inside
+  an explicit `BEGIN IMMEDIATE` — necessary because Python's sqlite3
+  implicitly commits before DDL, which would have silently defeated
+  `with conn:` rollback (found via the rollback test).
+- Forward-compat guard: stamped version > CURRENT → `ValueError`
+  ("database schema version N is newer than this build supports (M);
+  upgrade aicont"). Failed opens close the connection cleanly.
+- New `schema` subcommand: reports stamped/detected version, current
+  version, pending migration names (read-only, no StateStore open);
+  `--apply` migrates deliberately.
+- `tests/test_migrations.py` (8 tests): fresh-at-latest, unstamped
+  current shape, v0.1/v0.4/v0.5-0.6/v0.7 detection + migration,
+  second-open zero migrations, failure rollback (no partial columns,
+  version unchanged), newer-version refusal, schema CLI pending/apply.
+- The full pre-existing suite (incl. the old-shape fixture tests in
+  test_branching/test_swarm/test_fanout) passes untouched — the real
+  proof the refactor is behavior-preserving.
+
+- `python -m unittest discover -s tests` → **150 tests, 149 pass,
+  1 opt-in Ollama skip, 0 failures** (~6.7s).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **150 tests, all pass, 0 skips** (~8.3s).
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama

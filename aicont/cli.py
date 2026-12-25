@@ -34,7 +34,10 @@ from .agents import devin_catalog
 from .local import data_dir
 from .providers import InstalledOllama, ProviderRegistry
 from .routing import directed, registry_for, antigravity_status
-from .state import LeaseLostError, StateStore, valid_role
+from .state import (
+    CURRENT_SCHEMA_VERSION, LeaseLostError, MIGRATIONS, StateStore,
+    schema_status, valid_role,
+)
 
 CLOUD_SYNC_MARKERS = ("onedrive", "dropbox", "google drive", "icloud")
 CLOUD_SYNC_ENV_VARS = ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
@@ -407,6 +410,25 @@ def cmd_profile(args) -> int:
         store.close()
 
 
+def cmd_schema(args) -> int:
+    path = resolve_db(args)
+    if args.apply:
+        # Opening the store runs pending migrations implicitly; this is
+        # for operators who want the migration to be deliberate.
+        store = _store(args)
+        store.close()
+    if not path.exists():
+        print(json.dumps({
+            "path": str(path), "schema_version": None,
+            "current": CURRENT_SCHEMA_VERSION,
+            "pending": [name for _v, name, _s, _a in MIGRATIONS],
+            "note": "no database file yet",
+        }, indent=2))
+        return 0
+    print(json.dumps({"path": str(path), **schema_status(path)}, indent=2))
+    return 0
+
+
 def cmd_vault_init(args):
     print(json.dumps({"created": vault.initialize(), "note": vault.CONTEXT}))
     return 0
@@ -497,6 +519,12 @@ def main(argv=None) -> int:
     sp.set_defaults(fn=cmd_usage)
     sp = sub.add_parser("metrics"); add_db(sp)
     sp.set_defaults(fn=cmd_metrics)
+
+    sp = sub.add_parser("schema"); add_db(sp)
+    sp.add_argument("--apply", action="store_true",
+                    help="open the store now, running pending migrations "
+                         "explicitly (they also run implicitly on open)")
+    sp.set_defaults(fn=cmd_schema)
 
     sp = sub.add_parser("profile"); add_db(sp)
     sp.add_argument("profile_action",
