@@ -8,7 +8,15 @@ Open **AI Continuity** from Windows Start, then open a supported chat. The float
 
 Auto tracks clipboard changes by sequence number and owner process. It only reads the text on Send. A fresh copy expires after two minutes, a source change or a transfer attempt. Chrome tabs share a process, so check the active chat and use a specific mode if unsure. Never send credentials or unapproved project content.
 
-The overlay has no fixed character cutoff. It preserves whitespace and checks the entire receiving field twice, allowing Windows line-ending differences. It stops if focus or clipboard changes, a draft already exists, or the paste is incomplete. If the chat shortens the message or converts it to an attachment, **Save .txt** appears for 30 seconds while the full message is still on the clipboard. Save under a new name and attach it manually where supported. Provider and application limits still apply.
+The overlay has no fixed character cutoff. It preserves whitespace, normalizes line endings to `\n` before touching the clipboard, and checks the entire receiving field twice, allowing Windows line-ending differences. It stops if focus or clipboard changes, a draft already exists (`unsent_draft`), or the paste is incomplete (`paste_incomplete`). If the chat shortens the message or converts it to an attachment, **Save .txt** appears for 30 seconds while the full message is still on the clipboard. Save under a new name and attach it manually where supported. Provider and application limits still apply.
+
+**Theme.** The bar follows Windows' app theme (`AppsUseLightTheme`) and re-reads it when Windows broadcasts a theme change. The **A** button cycles auto → dark → light and persists the choice in `%LOCALAPPDATA%\AI-Continuity\overlay.json` (`{"theme":"auto|dark|light"}`). Dark is the default when the system is dark.
+
+**Copy.** The **Copy** button puts the latest captured reply on the clipboard (`Clipboard.SetText`, Unicode) and reports "Copied N chars". It never sends.
+
+**UIA probe.** Run `dist\AI-Continuity.exe --probe` to dump the RawViewWalker tree (depth 6, up to 400 nodes) of every Chrome, ChatGPT, Devin and Antigravity window to `dist\uia_probe_<app>.txt`. Windows exposing fewer than 20 nodes are marked `SHALLOW — needs --force-renderer-accessibility or CDP`. The probe never sends input; use it to update `extraction_rules.json` from real control names only.
+
+**CDP fallback.** Electron/Chromium apps often expose only a shallow UIA tree. If `AICONT_<SITE>_CDP` is set (e.g. `AICONT_CHATGPT_CDP=http://127.0.0.1:9229`) or `cdp_ports` in `extraction_rules.json` has a live endpoint, the overlay can read the last reply and paste+submit over the Chrome DevTools Protocol WebSocket instead of UIA. CDP is tried first; any failure falls back to UIA and then the clipboard path, and the status line reports the transport used (`CDP`, `UIA`, `clipboard`).
 
 If the overlay reports that Enter was pressed but does not see the input clear, check the other chat before resending. The helper never automatically retries submission. Clearing an input does not guarantee that the provider accepted the prompt or completed the work.
 
@@ -35,7 +43,10 @@ Rules live in `extraction_rules.json` (copied next to the exe by the build; `%LO
     "stable_polls": 2,
     "intermediate_markers": ["Let me think", "Analyzing"],
     "ignore_patterns": ["think", "tool", "timestamp"],
+    "ignore_roles": [], "ignore_names": [],
     "final_answer_patterns": [] },
+  "completion": { "poll_ms": 500, "timeout_ms": 30000, "stable_polls": 2 },
+  "cdp_ports": { "chatgpt": 9229, "devin": 9222, "antigravity": 9224 },
   "apps": {
     "DeepSeek": { "final_answer_patterns": ["ds-message"],
                   "ignore_patterns": ["ds-button"] }
@@ -47,4 +58,4 @@ Patterns are case-insensitive regexes matched against each block's UIA name/clas
 
 ## Developer checks
 
-From the project root in PowerShell, run `.\scripts\build_overlay.ps1` to compile with the installed .NET Framework compiler and test all 20 ordered pairs. Run `.\dist\AI-Continuity.exe --check | Out-String` to report supported controls without extracting replies or sending text. Run the executable without flags to show the bar. The executable uses Windows UI Automation. Detection depends on the English labels and installed program locations in this setup.
+From the project root in PowerShell, run `.\scripts\build_overlay.ps1` to compile with the installed .NET Framework compiler and test all 20 ordered pairs plus the in-memory transfer/extraction checks. `.\scripts\build_overlay.ps1 -Check` additionally runs `--check` (live control detection, read-only). Run `dist\AI-Continuity.exe --check | Out-String` to report supported controls without extracting replies or sending text, and `--probe` for the UIA tree dumps described above. Run the executable without flags to show the bar. The executable uses Windows UI Automation. Detection depends on the English labels and installed program locations in this setup.

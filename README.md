@@ -716,7 +716,15 @@ one subtree without invalidating siblings, budget cuts mark the
 capture PARTIAL with "[truncated — N children, not all shown]"
 markers, and `Diff` reports added/changed/removed nodes. UIA
 patterns are tried before the SendInput fallback, unchanged.
-Build with `scripts\build_overlay.ps1`; see `desktop/README.md`.
+v0.6 adds a `--probe` UIA tree dump (`dist\uia_probe_<app>.txt`,
+SHALLOW marker under 20 nodes), an optional CDP transport for
+Electron/Chromium apps (`AICONT_<SITE>_CDP` env or `cdp_ports` in
+`extraction_rules.json`; falls back to UIA, status shows the
+transport), a system-aware dark/light theme with a manual toggle
+(`overlay.json`), a Copy button that never sends, and stricter
+multi-line paste verification (`paste_incomplete` /
+`unsent_draft` aborts). Build with `scripts\build_overlay.ps1`
+(`-Check` adds live `--check`); see `desktop/README.md`.
 
 ## MCP server (aicont/mcp_server.py)
 

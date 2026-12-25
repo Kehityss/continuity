@@ -50,6 +50,7 @@ internal sealed class ExtractionRules {
     public List<string> IgnoreRoles = new List<string>();
     public List<string> IgnoreNames = new List<string>();
     public List<string> FinalAnswerPatterns = new List<string>();
+    public Dictionary<string, int> CdpPorts;
     public readonly Dictionary<string, AppRules> Apps =
         new Dictionary<string, AppRules>(StringComparer.OrdinalIgnoreCase);
 
@@ -90,6 +91,11 @@ internal sealed class ExtractionRules {
             "assistant said"
         };
         r.FinalAnswerPatterns = new List<string>(); // none by default
+        // CDP debug ports per app — only used when the matching env var
+        // is unset; probing still required before any CDP use.
+        r.CdpPorts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) {
+            { "ChatGPT", 9229 }, { "Devin", 9222 }, { "Antigravity", 9224 }
+        };
         r.Apps["DeepSeek"] = new AppRules {
             FinalAnswerPatterns = new List<string> { @"ds-message" },
             IgnorePatterns = null, IntermediateMarkers = null, MinChars = null
@@ -114,6 +120,9 @@ internal sealed class ExtractionRules {
 
         var top = AsDict(root, "defaults");
         ApplyScalars(r, top);
+        // "completion" sub-object carries the same timing knobs.
+        ApplyScalars(r, AsDict(root, "completion"));
+        r.CdpPorts = MergePorts(r.CdpPorts, AsDict(root, "cdp_ports"));
         r.IntermediateMarkers = MergeList(r.IntermediateMarkers, ListOf(top, "intermediate_markers"));
         r.IgnorePatterns = MergeList(r.IgnorePatterns, ListOf(top, "ignore_patterns"));
         r.IgnoreRoles = MergeList(r.IgnoreRoles, ListOf(top, "ignore_roles"));
@@ -168,6 +177,20 @@ internal sealed class ExtractionRules {
         object v;
         if (!d.TryGetValue(key, out v) || v == null) return null;
         try { return Convert.ToInt32(v); } catch { return null; }
+    }
+
+    static Dictionary<string, int> MergePorts(Dictionary<string, int> existing,
+                                              Dictionary<string, object> extra) {
+        var map = existing ?? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (extra != null) {
+            foreach (var kv in extra) {
+                try {
+                    int port = Convert.ToInt32(kv.Value);
+                    if (port > 0 && port < 65536) map[kv.Key] = port;
+                } catch { /* skip bad port */ }
+            }
+        }
+        return map;
     }
 
     static List<string> MergeList(List<string> existing, List<string> extra) {

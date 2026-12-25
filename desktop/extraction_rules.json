@@ -30,6 +30,16 @@
     ],
     "final_answer_patterns": []
   },
+  "completion": {
+    "poll_ms": 500,
+    "timeout_ms": 30000,
+    "stable_polls": 2
+  },
+  "cdp_ports": {
+    "chatgpt": 9229,
+    "devin": 9222,
+    "antigravity": 9224
+  },
   "apps": {
     "DeepSeek": {
       "final_answer_patterns": ["ds-message"],

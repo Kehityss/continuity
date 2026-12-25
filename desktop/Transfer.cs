@@ -23,7 +23,8 @@ internal sealed class RecentCopy {
 }
 
 internal static class Transfer {
-    public const string Incomplete = "Incomplete paste. Not sent.";
+    public const string Incomplete = "paste_incomplete: Incomplete paste. Not sent.";
+    public const string UnsentDraft = "unsent_draft: Draft kept. Not sent.";
     // Explicit choices never silently substitute a different source.
     public static async Task<string> Choose(string mode,Func<string> selection,Func<string> copied,
                                 Func<string> draft,Func<Task<string>> reply,Action<string> status) {
@@ -55,7 +56,7 @@ internal static class Transfer {
         if(!ready()) return changed;
         string initial=read();
         if(initial==null) return "Can't verify the chat box. Not sent.";
-        if(initial.Length!=0) return "Draft kept. Not sent.";
+        if(initial.Length!=0) return UnsentDraft;
         if(!ready()) return changed;
         paste();
         status("Checking the complete message…");

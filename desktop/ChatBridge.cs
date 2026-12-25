@@ -509,10 +509,21 @@ internal static class Bridge {
     }
     public static async Task<string> Deliver(string site,string text,Action<string> status) {
         Guard(text);
+        text=Theme.NormalizeNewlines(text);
         exportStamp=0;
+        // CDP transport first when configured for this site (Electron /
+        // Chromium apps with shallow UIA). Any failure falls back to UIA.
+        var cdp=Cdp.For(site,Rules());
+        if(cdp!=null){
+            try {
+                return await cdp.Deliver(text,status);
+            } catch(Exception ex) {
+                if(status!=null) status("CDP unavailable ("+ex.Message+") — using UIA.");
+            }
+        }
         Clipboard.SetText(text);
         uint stamp=GetClipboardSequenceNumber();
-        if(ReadClipboard(stamp)!=text) return "Clipboard changed. Not sent.";
+        if(ReadClipboard(stamp)!=text) return "Clipboard changed. Not sent. [clipboard]";
         Activate(site);
         for(int attempt=0;attempt<18;attempt++) {
             await Task.Delay(attempt<3?100:250);
@@ -522,7 +533,7 @@ internal static class Bridge {
             if(editor==null) continue;
             var current=Value(editor);
             if(current==null) break;
-            if(current!="") return "Draft kept. Not sent. Message copied.";
+            if(current!="") return Transfer.UnsentDraft+" Message copied. [UIA]";
             if(GetForegroundWindow()!=hwnd || Identify(hwnd)!=site) break;
             editor.SetFocus();
             await Task.Delay(100);
@@ -530,9 +541,9 @@ internal static class Bridge {
                 ()=>Value(editor),()=>SendKeys.SendWait("^v"),
                 ()=>SendKeys.SendWait("{ENTER}"),Task.Delay,status);
             if(outcome==Transfer.Incomplete) exportStamp=stamp;
-            return outcome;
+            return outcome+" [UIA]";
         }
-        return "Chat unavailable. Not sent. Text copied.";
+        return "Chat unavailable. Not sent. Text copied. [clipboard]";
     }
     public static string Diagnose() {
         var rows=new List<string>();
@@ -549,6 +560,58 @@ internal static class Bridge {
         }
         return String.Join(Environment.NewLine,rows);
     }
+    // ---- UIA probe (--probe): read-only tree dumps, never sends ----
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,System.Text.StringBuilder s,int n);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,System.Text.StringBuilder s,int n);
+
+    static void ProbeWalk(E el,int depth,int maxDepth,ref int count,System.Text.StringBuilder sb){
+        if(el==null || depth>maxDepth || count>=400) return;
+        count++;
+        var cur=el.Current;
+        var pats=el.GetSupportedPatterns();
+        var names=String.Join(",",pats.Select(p=>{
+            var n=p.ProgrammaticName??"";
+            return n.StartsWith("PatternIdentifiers.")?n.Substring(19):n;
+        }));
+        sb.Append(' ',depth*2)
+          .Append(cur.ControlType.ProgrammaticName.Replace("ControlType.",""))
+          .Append(" | name=").Append(cur.Name??"")
+          .Append(" | aid=").Append(cur.AutomationId??"")
+          .Append(" | class=").Append(cur.ClassName??"")
+          .Append(" | patterns=").Append(names).Append('\n');
+        var walker=TreeWalker.RawViewWalker;
+        for(var kid=walker.GetFirstChild(el);kid!=null;kid=walker.GetNextSibling(kid))
+            ProbeWalk(kid,depth+1,maxDepth,ref count,sb);
+    }
+
+    // Enumerate top-level windows of the probe apps and dump the first
+    // 400 UIA nodes (depth 6) per window to dist/uia_probe_<app>.txt.
+    public static int Probe(){
+        var dir=AppDomain.CurrentDomain.BaseDirectory;
+        foreach(string proc in new[]{"chrome","ChatGPT","Devin","Antigravity"}){
+            var sb=new System.Text.StringBuilder();
+            sb.AppendLine("# uia probe "+proc+" "+DateTime.Now.ToString("s"));
+            int wins=0;
+            foreach(var hwnd in Windows(proc)){
+                wins++;
+                var cls=new System.Text.StringBuilder(256);GetClassName(hwnd,cls,256);
+                var ttl=new System.Text.StringBuilder(512);GetWindowText(hwnd,ttl,512);
+                sb.AppendLine("== window class="+cls+" name="+ttl+" pid="+Pid(hwnd)+" ==");
+                int count=0;
+                try{
+                    var root=E.FromHandle(hwnd);
+                    ProbeWalk(root,0,6,ref count,sb);
+                }catch(Exception ex){sb.AppendLine("  <uia error: "+ex.Message+">");}
+                sb.AppendLine("-- nodes="+count);
+                if(count<20)
+                    sb.AppendLine("SHALLOW — needs --force-renderer-accessibility or CDP");
+            }
+            if(wins==0) sb.AppendLine("(no windows)");
+            File.WriteAllText(Path.Combine(dir,"uia_probe_"+proc.ToLowerInvariant()+".txt"),sb.ToString());
+        }
+        return 0;
+    }
+
     public static void Test() {
         foreach(string x in Names) foreach(string y in Names.Where(n=>n!=x)) {
             var pair=new Pair{Left=x,Right=y};

@@ -222,6 +222,44 @@ internal static class TransferChecks {
         Assert(d.Added.Count==snap2.Nodes.Count && d.Removed.Count==snap1.Nodes.Count,
             "diff reports added/removed across generations");
 
+        // ---- v0.6 parity checks ----
+        // theme resolution: registry 0 -> dark, 1 -> light, pref overrides
+        Assert(Theme.FromSystem(0)==AppTheme.Dark,"system dark -> dark");
+        Assert(Theme.FromSystem(1)==AppTheme.Light,"system light -> light");
+        Assert(Theme.Resolve("dark",1)==AppTheme.Dark,"pref dark wins");
+        Assert(Theme.Resolve("light",0)==AppTheme.Light,"pref light wins");
+        Assert(Theme.Resolve("auto",0)==AppTheme.Dark,"auto follows system");
+        Assert(Theme.Resolve("bogus",1)==AppTheme.Light,"bad pref -> auto");
+        // newline normalization: one convention end-to-end
+        Assert(Theme.NormalizeNewlines("a\r\nb\rc")=="a\nb\nc","newlines normalized");
+        Assert(Transfer.Matches("a\nb","a\r\nb"),"clipboard newline round-trip");
+        // paste_incomplete aborts before Enter; unsent_draft aborts before paste
+        var incRun=new Composer();
+        var incResult=incRun.Run("payload","partial");
+        Assert(incResult.StartsWith("paste_incomplete") && incRun.enters==0 && incRun.pastes==1,
+            "paste_incomplete before Enter");
+        var draftRun=new Composer{input="existing draft"};
+        var draftResult=draftRun.Run("new","new");
+        Assert(draftResult.StartsWith("unsent_draft") && draftRun.pastes==0 && draftRun.enters==0,
+            "unsent_draft before paste");
+        // CDP /json/list target matching
+        string list="[{\"type\":\"page\",\"url\":\"https://chatgpt.com/c/1\",\"webSocketDebuggerUrl\":\"ws://x/page1\"},"+
+            "{\"type\":\"page\",\"url\":\"https://chat.deepseek.com/\",\"webSocketDebuggerUrl\":\"ws://x/ds\"},"+
+            "{\"type\":\"browser\",\"url\":\"devtools://x\"}]";
+        Assert(Cdp.MatchPageTarget(list,"ChatGPT")=="ws://x/page1","cdp chatgpt target");
+        Assert(Cdp.MatchPageTarget(list,"DeepSeek")=="ws://x/ds","cdp deepseek target");
+        Assert(Cdp.MatchPageTarget(list,"Devin")==null,"cdp miss -> null");
+        Assert(Cdp.MatchPageTarget("not json","ChatGPT")==null,"cdp bad json -> null");
+        Assert(Cdp.SiteOf("https://app.devin.ai/x")=="Devin","cdp site map devin");
+        Assert(Cdp.SiteOf("https://chat.openai.com/c/2")=="ChatGPT","cdp site map openai");
+        // missing extraction_rules.json -> safe defaults incl. cdp ports
+        string missingPath=Path.Combine(Path.GetTempPath(),"aicont-no-such-rules.json");
+        var def=ExtractionRules.Load(missingPath);
+        Assert(def.MinChars==20,"missing rules -> min_chars default");
+        Assert(def.CdpPorts!=null && def.CdpPorts.ContainsKey("ChatGPT") &&
+            def.CdpPorts["ChatGPT"]==9229,"missing rules -> cdp port defaults");
+        Assert(def.StablePolls>=1 && def.PollMs>=100,"completion defaults present");
+
         Console.WriteLine(passed+" checks passed. No live sends.");
     }
 }

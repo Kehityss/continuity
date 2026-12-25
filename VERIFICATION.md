@@ -718,3 +718,29 @@ Untested live: AX path against real DOMs, MCP server against a real
 MCP client, desktop snapshot against live UIA trees. Unit coverage
 only. Python suite and C# checks below; no live submits to any AI
 account.
+
+## Desktop overlay v0.6 parity (overlay-v0.6.0)
+
+Date: this pass. `--probe` mode dumps RawViewWalker trees (depth 6,
+400-node cap) for chrome/ChatGPT/Devin/Antigravity to
+`dist\uia_probe_<app>.txt` with a SHALLOW marker under 20 nodes —
+probe run on this machine: chrome ~40 nodes, ChatGPT/Devin/Antigravity
+SHALLOW (<=14 nodes), confirming the CDP fallback is needed for the
+Electron apps. CDP transport (`desktop/Cdp.cs`): env
+`AICONT_<SITE>_CDP` or `cdp_ports` in extraction_rules.json ->
+`/json/version` probe -> `/json/list` page-target URL match ->
+WebSocket Runtime.evaluate + Input.insertText/dispatchKeyEvent; any
+failure falls back to UIA then clipboard+SendKeys, and the status line
+reports `CDP`/`UIA`/`clipboard`. Theme: HKCU AppsUseLightTheme +
+WM_SETTINGCHANGE listener + A/D/L toggle persisted to overlay.json.
+Copy button (STA Clipboard.SetText, "Copied N chars", never sends).
+Multi-line fidelity: `\r\n`->`\n` before clipboard, readback verify,
+`paste_incomplete` and `unsent_draft` abort codes.
+
+Verification: `scripts\build_overlay.ps1 -Check` -> Release build OK,
+20-pair test OK, **97 TransferChecks pass** (incl. new theme,
+newline round-trip, paste_incomplete/unsent_draft, CDP target-match
+and missing-rules-defaults cases). `dist\AI-Continuity.exe --probe`
+wrote all four probe files. `python -B -m unittest discover -s tests`
+-> **167 tests, OK (skipped=2)**. No live sends; CDP path exercised
+only through in-memory fakes (no debug port was live on this machine).
