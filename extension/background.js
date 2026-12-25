@@ -8,10 +8,12 @@ const SITE_PATTERNS = {
   devin: ['https://app.devin.ai/*'],
   deepseek: ['https://chat.deepseek.com/*'],
   gemini: ['https://gemini.google.com/*'],
+  chatgpt: ['https://chatgpt.com/*', 'https://chat.openai.com/*'],
 };
 const SITES = Object.keys(SITE_PATTERNS);
-const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini' };
+const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini', chatgpt: 'ChatGPT' };
 const KEEPALIVE_ALARM = 'aicont-bounce-keepalive';
+const BOUNCE_SESSION_KEY = 'aicont_bounce_state';
 const MAX_BOUNCE_ROUNDS = 10;
 
 let bounce = null; // {active, abort, originTabId, targetTabId}
@@ -21,21 +23,32 @@ function siteOfUrl(url) {
     const u = new URL(url);
     if (u.hostname === 'chat.deepseek.com') return 'deepseek';
     if (u.hostname === 'gemini.google.com') return 'gemini';
-    if (u.hostname === 'app.devin.ai' || u.hostname.endsWith('.devin.ai')) {
-      return 'devin';
-    }
+    if (u.hostname === 'app.devin.ai') return 'devin';
+    if (u.hostname === 'chatgpt.com' || u.hostname === 'chat.openai.com') return 'chatgpt';
   } catch (e) { /* not a URL */ }
   return null;
+}
+
+async function saveBounceSession(state) {
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      if (state) await chrome.storage.session.set({ [BOUNCE_SESSION_KEY]: state });
+      else await chrome.storage.session.remove(BOUNCE_SESSION_KEY);
+    }
+  } catch { /* ignore */ }
 }
 
 async function tabsForSite(site) {
   return chrome.tabs.query({ url: SITE_PATTERNS[site] });
 }
 
-async function findTargetTab(toSite) {
+async function findTargetTab(toSite, sourceTab) {
   const tabs = await tabsForSite(toSite);
   if (!tabs.length) {
-    return { error: `target tab not open — open ${LABEL[toSite]} in another tab and retry` };
+    return {
+      errorCode: 'target_tab_not_open',
+      detail: `Open ${LABEL[toSite]} in another tab and retry`,
+    };
   }
   let target = tabs[0];
   let multiple = false;
@@ -45,7 +58,19 @@ async function findTargetTab(toSite) {
       ((b.lastAccessed || 0) > (a.lastAccessed || 0) ? b : a)
     );
   }
-  return { tab: target, multiple, count: tabs.length };
+  if (sourceTab && target.id === sourceTab.id) {
+    return {
+      errorCode: 'same_tab',
+      detail: 'Source and target are the same tab',
+    };
+  }
+  if (siteOfUrl(target.url) !== toSite) {
+    return {
+      errorCode: 'target_url_not_supported',
+      detail: `Tab ${target.id} is not a ${LABEL[toSite]} chat`,
+    };
+  }
+  return { tab: target, multiple, count: tabs.length, pickedTabId: target.id };
 }
 
 function safeSend(tabId, payload) {
@@ -77,6 +102,151 @@ function stopKeepalive() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const EXT_VERSION = chrome.runtime.getManifest().version;
+
+const CONTENT_FILES = {
+  chatgpt:  ['content-chatgpt.js', 'extractors.js', 'content-common.js'],
+  gemini:   ['content-gemini.js',  'extractors.js', 'content-common.js'],
+  deepseek: ['content-deepseek.js', 'extractors.js', 'content-common.js'],
+  devin:    ['content-devin.js',   'extractors.js', 'content-common.js'],
+};
+const CONTENT_CSS = ['overlay.css'];
+
+async function pingContent(tabId) {
+  try {
+    const res = await Promise.race([
+      chrome.tabs.sendMessage(tabId, { type: 'aicont-ping' }),
+      new Promise((r) => setTimeout(() => r(null), 700)),
+    ]);
+    return res && res.ok ? res : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; cleanup(); resolve(v); };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info.status === 'complete') finish(true);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  });
+}
+
+async function ensureContentScript(tabId, site) {
+  const pong = await pingContent(tabId);
+  if (pong && pong.version === EXT_VERSION) {
+    return { ok: true, injected: false };
+  }
+  if (pong && pong.version !== EXT_VERSION) {
+    return {
+      ok: false,
+      errorCode: 'content_script_outdated',
+      detail: `Reload the target tab once to activate v${EXT_VERSION}`,
+    };
+  }
+
+  let tab = await chrome.tabs.get(tabId);
+  if (tab.discarded || tab.status === 'unloaded') {
+    await chrome.tabs.reload(tabId);
+    const complete = await waitForTabComplete(tabId, 8000);
+    if (!complete) {
+      return {
+        ok: false,
+        errorCode: 'target_tab_discarded',
+        detail: 'Target tab did not reload in time. Reload it manually.',
+      };
+    }
+    tab = await chrome.tabs.get(tabId);
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: CONTENT_FILES[site],
+    });
+    try {
+      await chrome.scripting.insertCSS({
+        target: { tabId },
+        files: CONTENT_CSS,
+      });
+    } catch (e) {
+      /* CSS may already be injected; not fatal */
+    }
+  } catch (e) {
+    return {
+      ok: false,
+      errorCode: 'content_script_injection_failed',
+      detail: String(e && e.message ? e.message : e),
+    };
+  }
+
+  const after = await pingContent(tabId);
+  if (!after) {
+    return {
+      ok: false,
+      errorCode: 'content_script_injection_failed',
+      detail: 'Injected files but content script did not answer ping',
+    };
+  }
+  return { ok: true, injected: true };
+}
+
+async function sendToTab(tabId, site, msg) {
+  let firstError = null;
+  try {
+    return await chrome.tabs.sendMessage(tabId, msg);
+  } catch (e) {
+    firstError = e;
+  }
+
+  const injected = await ensureContentScript(tabId, site);
+  if (!injected.ok) return { ok: false, ...injected };
+
+  try {
+    return await chrome.tabs.sendMessage(tabId, msg);
+  } catch (e) {
+    return {
+      ok: false,
+      errorCode: 'receiving_end_missing',
+      detail: String(e && e.message ? e.message : e),
+    };
+  }
+}
+
+const MAX_HISTORY = 10;
+
+async function recordHistory(entry) {
+  try {
+    const stored = await chrome.storage.local.get('aicont_history');
+    const prev = Array.isArray(stored.aicont_history) ? stored.aicont_history : [];
+    const next = [{ ts: Date.now(), ...entry }, ...prev].slice(0, MAX_HISTORY);
+    await chrome.storage.local.set({ aicont_history: next });
+  } catch { /* non-fatal */ }
+}
+
+let notifyTargetsTimer = null;
+function scheduleTargetsRefresh() {
+  if (notifyTargetsTimer) clearTimeout(notifyTargetsTimer);
+  notifyTargetsTimer = setTimeout(async () => {
+    notifyTargetsTimer = null;
+    for (const site of SITES) {
+      try {
+        const tabs = await tabsForSite(site);
+        for (const t of tabs) {
+          if (t && t.id) safeSend(t.id, { type: 'aicont-targets-changed' });
+        }
+      } catch { /* ignore */ }
+    }
+  }, 150);
+}
 
 async function bounceSettings() {
   const stored = await chrome.storage.local.get([
@@ -96,7 +266,7 @@ async function bounceSettings() {
 // One leg: send `text` to `tab`, which pastes, sends, waits for the
 // response to finish streaming, extracts it, and returns the text.
 async function bounceLeg(tab, toSite, text, meta) {
-  return chrome.tabs.sendMessage(tab.id, {
+  return sendToTab(tab.id, toSite, {
     type: 'aicont-bounce-leg',
     text: text,
     meta: meta,
@@ -141,8 +311,12 @@ async function runBounce(originTab, originSite, targetTab, targetSite, firstText
         return;
       }
       if (!res || !res.ok) {
-        const err = (res && res.error) || 'paste_failed';
+        const err = (res && (res.errorCode || res.error)) || 'paste_failed';
         bounceStatus(`auto-bounce stopped: ${err}`, 'error');
+        await recordHistory({
+          from: originSite, to: targetSite, chars: (payload || '').length,
+          mode: 'auto', ok: false, errorCode: err,
+        });
         return;
       }
       payload = res.text;
@@ -158,6 +332,7 @@ async function runBounce(originTab, originSite, targetTab, targetSite, firstText
     try {
       await chrome.tabs.update(originTab.id, {active: true});
     } catch (e) { /* tab may be gone */ }
+    await recordHistory({ from: originSite, to: targetSite, chars: (payload || '').length, mode: 'auto', ok: true, rounds });
     bounceStatus(`Round ${rounds}/${rounds} done ✓ — auto-bounce complete`, 'ok');
   } catch (e) {
     bounceStatus(`auto-bounce stopped: ${e && e.message ? e.message : String(e)}`, 'error');
@@ -167,6 +342,7 @@ async function runBounce(originTab, originSite, targetTab, targetSite, firstText
       : [];
     bounce = null;
     stopKeepalive();
+    void saveBounceSession(null);
     for (const tabId of tabs) {
       safeSend(tabId, { type: 'aicont-bounce-state', active: false });
     }
@@ -179,7 +355,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // Overlay asks which other sites currently have open tabs.
   if (msg.type === 'aicont-targets') {
     (async () => {
-      const fromSite = msg.site || siteOfUrl(sender.tab && sender.tab.url);
+      const fromSite = siteOfUrl(sender.tab && sender.tab.url);
       const targets = [];
       for (const site of SITES) {
         if (site === fromSite) continue;
@@ -203,6 +379,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       try {
+        if (chrome.permissions && chrome.permissions.contains) {
+          const granted = await chrome.permissions.contains({ permissions: ['debugger'] });
+          if (!granted) {
+            sendResponse({ ok: false, error: 'ax_permission_required' });
+            return;
+          }
+        }
         const res = await globalThis.AICONT_AX.extract(tab.id, msg.spec || {});
         sendResponse(res);
       } catch (e) {
@@ -221,7 +404,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'aicont-bounce-stop') {
-    if (bounce && bounce.active) bounce.abort = true;
+    if (bounce && bounce.active) {
+      bounce.abort = true;
+      setBounceUi(false);
+    } else if (chrome.storage && chrome.storage.session) {
+      chrome.storage.session.get(BOUNCE_SESSION_KEY).then((d) => {
+        const s = d && d[BOUNCE_SESSION_KEY];
+        if (s) {
+          for (const id of [s.originTabId, s.targetTabId]) {
+            if (id) safeSend(id, { type: 'aicont-bounce-state', active: false });
+          }
+          void saveBounceSession(null);
+        }
+      }).catch(() => {});
+    }
     sendResponse({ ok: true });
     return false;
   }
@@ -230,31 +426,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const fromTab = sender.tab;
       if (!fromTab || !fromTab.id) {
-        sendResponse({ ok: false, error: 'source tab not open' });
+        sendResponse({ ok: false, errorCode: 'target_tab_not_open', error: 'source tab not open' });
         return;
       }
       if (bounce && bounce.active) {
-        sendResponse({ ok: false, error: 'auto-bounce already running' });
+        sendResponse({ ok: false, errorCode: 'bounce_busy', error: 'auto-bounce already running' });
         return;
       }
-      const fromSite = msg.site || siteOfUrl(fromTab.url);
+      const fromSite = siteOfUrl(fromTab.url);
       if (!fromSite || !SITE_PATTERNS[fromSite]) {
-        sendResponse({ ok: false, error: 'origin not in host_permissions' });
+        sendResponse({ ok: false, errorCode: 'target_url_not_supported', error: 'origin not in host_permissions' });
         return;
       }
       const toSite = msg.target;
-      if (!toSite || !SITE_PATTERNS[toSite] || toSite === fromSite) {
-        sendResponse({ ok: false, error: 'invalid_target' });
+      if (!toSite || !SITE_PATTERNS[toSite]) {
+        sendResponse({ ok: false, errorCode: 'target_url_not_supported', error: 'invalid_target' });
+        return;
+      }
+      if (toSite === fromSite) {
+        sendResponse({ ok: false, errorCode: 'same_tab', error: 'same_tab' });
         return;
       }
       const text = typeof msg.text === 'string' ? msg.text : '';
       if (!text) {
-        sendResponse({ ok: false, error: 'empty_message' });
+        sendResponse({ ok: false, errorCode: 'empty_message', error: 'empty_message' });
         return;
       }
-      const found = await findTargetTab(toSite);
-      if (found.error) {
-        sendResponse({ ok: false, error: found.error });
+      const found = await findTargetTab(toSite, fromTab);
+      if (found.errorCode) {
+        sendResponse({ ok: false, errorCode: found.errorCode, error: found.errorCode, detail: found.detail });
         return;
       }
 
@@ -266,6 +466,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         originTab: fromTab,
         targetTab: found.tab,
       };
+      void saveBounceSession({ active: true, originTabId: fromTab.id, targetTabId: found.tab.id });
       startKeepalive();
       setBounceUi(true);
       sendResponse({ ok: true });
@@ -281,53 +482,55 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     const fromTab = sender.tab;
     if (!fromTab || !fromTab.id) {
-      sendResponse({ ok: false, error: 'source tab not open' });
+      sendResponse({ ok: false, errorCode: 'target_tab_not_open', error: 'source tab not open' });
       return;
     }
-    const fromSite = msg.site || siteOfUrl(fromTab.url);
+    const fromSite = siteOfUrl(fromTab.url);
     if (!fromSite || !SITE_PATTERNS[fromSite]) {
-      sendResponse({ ok: false, error: 'origin not in host_permissions' });
+      sendResponse({ ok: false, errorCode: 'target_url_not_supported', error: 'origin not in host_permissions' });
       return;
     }
     const toSite = msg.target;
-    if (!toSite || !SITE_PATTERNS[toSite] || toSite === fromSite) {
-      sendResponse({ ok: false, error: 'invalid_target' });
+    if (!toSite || !SITE_PATTERNS[toSite]) {
+      sendResponse({ ok: false, errorCode: 'target_url_not_supported', error: 'invalid_target' });
+      return;
+    }
+    if (toSite === fromSite) {
+      sendResponse({ ok: false, errorCode: 'same_tab', error: 'same_tab' });
       return;
     }
     const text = typeof msg.text === 'string' ? msg.text : '';
     if (!text) {
-      sendResponse({ ok: false, error: 'empty_message' });
+      sendResponse({ ok: false, errorCode: 'empty_message', error: 'empty_message' });
       return;
     }
 
-    const found = await findTargetTab(toSite);
-    if (found.error) {
-      sendResponse({ ok: false, error: found.error });
+    const found = await findTargetTab(toSite, fromTab);
+    if (found.errorCode) {
+      sendResponse({ ok: false, errorCode: found.errorCode, error: found.errorCode, detail: found.detail });
       return;
     }
     const target = found.tab;
     if (msg.targetTabId != null && msg.targetTabId !== target.id) {
-      sendResponse({ok:false, error:'target_changed'});
+      sendResponse({ok:false, errorCode:'target_changed', error:'target_changed'});
       return;
     }
 
-    let res;
-    try {
-      res = await chrome.tabs.sendMessage(target.id, {
-        type: 'aicont-paste',
-        text: text,
-      });
-    } catch (e) {
-      sendResponse({
-        ok: false,
-        error: `${LABEL[toSite]} tab not reachable (${e.message})`,
-      });
-      return;
-    }
+    const res = await sendToTab(target.id, toSite, {
+      type: 'aicont-paste',
+      text: text,
+    });
     if (!res || !res.ok) {
       sendResponse({
         ok: false,
-        error: (res && res.error) || 'paste_failed',
+        errorCode: (res && res.errorCode) || 'paste_failed',
+        error: (res && (res.errorCode || res.error)) || 'paste_failed',
+        detail: res && res.detail,
+      });
+      await recordHistory({
+        from: fromSite, to: toSite, chars: text.length,
+        mode: 'manual', ok: false,
+        errorCode: (res && res.errorCode) || 'paste_failed',
       });
       return;
     }
@@ -354,7 +557,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       kind: 'ok',
     });
 
-    sendResponse({ ok: true });
+    await recordHistory({ from: fromSite, to: toSite, chars: text.length, mode: 'manual', ok: true });
+    sendResponse({ ok: true, pickedTabId: target.id });
   })();
 
   return true; // async sendResponse
@@ -364,4 +568,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // idle timer so long bounce loops are not killed mid-round.
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === KEEPALIVE_ALARM) { /* no-op wake */ }
+});
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (siteOfUrl(tab && tab.url)) scheduleTargetsRefresh();
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url || changeInfo.status === 'complete') {
+    if (siteOfUrl(changeInfo.url || (tab && tab.url))) scheduleTargetsRefresh();
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (bounce && bounce.active && (bounce.originTabId === tabId || bounce.targetTabId === tabId)) {
+    bounce.abort = true;
+    bounceStatus('auto-bounce stopped: chat tab closed', 'error');
+    stopKeepalive();
+  }
+  scheduleTargetsRefresh();
 });

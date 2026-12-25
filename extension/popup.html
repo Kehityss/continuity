@@ -9,23 +9,35 @@
 <header>
   <svg class="mark" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#007563"/><path d="M8 16h22l-6-6M32 24H10l6 6" fill="none" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
   <strong>AI Continuity</strong>
+  <span class="ver" id="ext-ver">v0.6.0</span>
   <button id="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>Settings</button>
 </header>
 <main id="home">
   <h1 id="headline">Open a chat</h1>
   <p id="hint">Choose a chat to start.</p>
   <section id="source" hidden>
-    <div class="line"><span id="from"></span><button id="refresh" title="Refresh reply" aria-label="Refresh reply"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button></div>
+    <div class="line">
+      <span id="from"></span>
+      <span class="source-actions">
+        <span id="preview-meta" class="meta"></span>
+        <button id="copy-preview" title="Copy reply" aria-label="Copy reply">Copy</button>
+        <button id="refresh" title="Refresh reply" aria-label="Refresh reply"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>
+      </span>
+    </div>
     <div id="preview"></div>
   </section>
   <h2 id="to" hidden>Send to</h2>
   <div id="chats"></div>
   <button class="primary" id="send" disabled hidden><span></span><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
   <p id="notice" role="status"></p>
+  <div id="history-wrap" class="history-wrap">
+    <button id="history-toggle" type="button" class="history-toggle" aria-expanded="false">Recent relays <span id="history-count" class="meta"></span></button>
+    <div id="history-list" hidden></div>
+  </div>
 </main>
 <main id="options" hidden>
   <h1>Settings</h1>
-  <h2>Show the shortcut in chats</h2>
+  <h2>Show shortcut overlay in chats</h2>
   <div id="switches"></div>
   <h2>Automatic replies</h2>
   <label class="line">Rounds per conversation <input type="number" id="ab-rounds" min="1" max="10" required></label>
@@ -39,9 +51,14 @@
     <div id="selftest-results" role="status"></div>
     <details>
       <summary>Edit site selectors</summary>
-      <p>Only change these rules if a chat site has changed its layout. Save before testing.</p>
+      <p>Only change these rules if a chat site changed its layout. Save before testing.</p>
       <div id="editors"></div>
     </details>
+    <div class="btn-row">
+      <button id="export-cfg" type="button">Export JSON</button>
+      <button id="import-cfg" type="button">Import JSON</button>
+      <input id="import-file" type="file" accept=".json" hidden />
+    </div>
     <button id="reset-all">Restore default settings</button>
   </details>
   <footer><button class="primary" id="save">Save settings</button><p id="status" role="status"></p></footer>

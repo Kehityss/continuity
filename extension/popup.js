@@ -2,13 +2,15 @@
 
 const $ = id => document.getElementById(id);
 const sites = {
-  devin: ['Devin', 'app.devin.ai', '#194990', '#e5efff', 'M4 5h11a6 6 0 0 1 6 6v4a5 5 0 0 1-5 5H8l-5 3V9a4 4 0 0 1 1-4Zm4 5v5h2v-5Zm6 0v5h2v-5Z'],
-  deepseek: ['DeepSeek', 'chat.deepseek.com', '#365ff2', '#edf1ff', 'M2 10q5-5 11 1 5 4 6-3l-3-3q4-1 5 2l3-1-2 5q-2 10-12 8Q3 18 2 10Zm3 1q3 6 10 5Q9 10 5 11Z'],
-  gemini: ['Gemini', 'gemini.google.com', '#7554dc', '#f1ecff', 'M12 0Q13 11 24 12Q13 13 12 24Q11 13 0 12Q11 11 12 0Z'],
+  devin: ['Devin', ['app.devin.ai'], '#194990', '#e5efff', 'M4 5h11a6 6 0 0 1 6 6v4a5 5 0 0 1-5 5H8l-5 3V9a4 4 0 0 1 1-4Zm4 5v5h2v-5Zm6 0v5h2v-5Z', false],
+  deepseek: ['DeepSeek', ['chat.deepseek.com'], '#365ff2', '#edf1ff', 'M2 10q5-5 11 1 5 4 6-3l-3-3q4-1 5 2l3-1-2 5q-2 10-12 8Q3 18 2 10Zm3 1q3 6 10 5Q9 10 5 11Z', false],
+  gemini: ['Gemini', ['gemini.google.com'], '#7554dc', '#f1ecff', 'M12 0Q13 11 24 12Q13 13 12 24Q11 13 0 12Q11 11 12 0Z', false],
+  chatgpt: ['ChatGPT', ['chatgpt.com', 'chat.openai.com'], '#10a37f', '#e7f7f2', 'M12 2a5 5 0 0 1 4.6 3.1A5 5 0 0 1 20 12a5 5 0 0 1-3.4 4.7A5 5 0 0 1 12 22a5 5 0 0 1-4.6-3.1A5 5 0 0 1 4 12a5 5 0 0 1 3.4-4.7A5 5 0 0 1 12 2Zm0 4.5A5.5 5.5 0 1 0 17.5 12 5.5 5.5 0 0 0 12 6.5Z', true],
 };
 const keys = Object.keys(sites);
 const nameOf = site => sites[site][0];
-const siteOf = tab => keys.find(key => tab?.url?.startsWith('https://' + sites[key][1] + '/'));
+const primaryHost = site => sites[site][1][0];
+const siteOf = tab => keys.find(key => sites[key][1].some(h => tab?.url?.startsWith('https://' + h + '/')));
 function badge(site) {
   const [, , ink, bg, path] = sites[site];
   return `<span aria-hidden="true" class="badge" style="--ink:${ink};--bg:${bg}"><svg viewBox="0 0 24 24"><path fill-rule="evenodd" d="${path}"/></svg></span>`;
@@ -23,9 +25,9 @@ let pending = false;
 async function home() {
   const [tab] = await chrome.tabs.query({active:true, currentWindow:true});
   const from = siteOf(tab);
-  const tabs = await chrome.tabs.query({url: keys.map(k => 'https://' + sites[k][1] + '/*')});
-  const choices = keys.filter(k => k !== from);
-  const open = site => tabs.filter(t => siteOf(t) === site).sort((a,b) => b.lastAccessed - a.lastAccessed);
+  const tabs = await chrome.tabs.query({url: keys.flatMap(k => sites[k][1].map(h => 'https://' + h + '/*'))});
+  const open = site => tabs.filter(t => siteOf(t) === site).sort((a,b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  const choices = keys.filter(k => k !== from && (!sites[k][5] || open(k).length));
   const {last_target_site:last} = await chrome.storage.local.get('last_target_site');
   let selected = choices.find(k => k === last && open(k).length) || choices.find(k => open(k).length);
   let reply;
@@ -40,7 +42,12 @@ async function home() {
     catch { /* The tab may predate the extension installation. */ }
     $('preview').textContent = !reply ? 'Reload this chat tab to connect it.' :
       reply.preview || 'Wait for an answer, then press refresh.';
+    const txt = reply?.preview || '';
+    const wc = txt ? (txt.match(/\S+/g) || []).length : 0;
+    $('preview-meta').textContent = txt ? `${wc}w · ${txt.length}c` : '';
+    $('copy-preview').disabled = !txt;
   }
+  await renderHistory();
   function choose(site) {
     selected = site;
     for (const row of $('chats').querySelectorAll('[aria-pressed]')) {
@@ -56,7 +63,7 @@ async function home() {
     const matches = open(site);
     const pick = from && matches.length;
     const row = document.createElement('button');
-    row.className = 'chat';
+    row.className = site === 'chatgpt' ? 'chatgpt-site-row' : 'chat';
     row.dataset.site = site;
     const detail = !matches.length ? 'Open in a new tab' :
       matches.length === 1 ? 'Tab open' : matches.length + ' tabs open';
@@ -71,7 +78,7 @@ async function home() {
         await chrome.tabs.update(matches[0].id, {active:true});
         await chrome.windows.update(matches[0].windowId, {focused:true});
       } else {
-        await chrome.tabs.create({url:'https://' + sites[site][1] + '/'});
+        await chrome.tabs.create({url:'https://' + primaryHost(site) + '/'});
       }
     };
     $('chats').append(row);
@@ -102,6 +109,28 @@ const fields = {
   delay: ['auto_bounce_delay_ms', 1000, 1000],
   timeout: ['streaming_timeout_ms', 60000, 1000]
 };
+async function renderHistory() {
+  const box = $('history-list');
+  const cnt = $('history-count');
+  if (!box) return;
+  try {
+    const { aicont_history: items = [] } = await chrome.storage.local.get('aicont_history');
+    cnt.textContent = items.length ? `(${items.length})` : '';
+    if (!items.length) { box.innerHTML = '<div class="history-row"><span>No transfers yet.</span></div>'; return; }
+    box.replaceChildren();
+    for (const h of items.slice(0, 8)) {
+      const row = document.createElement('div');
+      row.className = 'history-row';
+      const t = new Date(h.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const left = document.createElement('span');
+      left.textContent = `${nameOf(h.from) || h.from} → ${nameOf(h.to) || h.to} (${h.mode === 'auto' ? 'Auto' : 'Manual'})`;
+      const right = document.createElement('span');
+      right.textContent = `${h.chars}c · ${t}`;
+      row.append(left, right);
+      box.append(row);
+    }
+  } catch { /* ignore */ }
+}
 function describeRounds() {
   const n = $('ab-rounds').valueAsNumber;
   $('roundHint').textContent = $('ab-rounds').checkValidity() ?
@@ -192,6 +221,58 @@ async function init() {
         out.append(row);
       }
     } catch { out.textContent = 'Open or reload a supported chat first.'; }
+  };
+  $('copy-preview').onclick = async () => {
+    const txt = $('preview').textContent || '';
+    if (!txt) return;
+    try { await navigator.clipboard.writeText(txt); notice('Copied reply to clipboard.'); }
+    catch { notice('Copy failed.', true); }
+  };
+  const EXPORT_KEYS = ['aicont_selectors', 'aicont_overlay', 'aicont_pos',
+    'last_target_site', 'auto_bounce_rounds', 'auto_bounce_delay_ms',
+    'streaming_timeout_ms', 'aicont_history'];
+  $('export-cfg').onclick = async () => {
+    const settings = await chrome.storage.local.get(EXPORT_KEYS);
+    const payload = {
+      schema: 1,
+      version: chrome.runtime.getManifest().version,
+      exportedAt: new Date().toISOString(),
+      settings,
+    };
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+    a.download = 'ai-continuity-settings.json';
+    a.click();
+  };
+  $('import-cfg').onclick = () => $('import-file').click();
+  $('import-file').onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      const parsed = JSON.parse(await f.text());
+      let settings = null;
+      if (parsed && parsed.schema === 1 && parsed.settings && typeof parsed.settings === 'object') {
+        settings = parsed.settings;
+      } else if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        settings = parsed; // legacy flat export
+      }
+      if (!settings) throw Error();
+      const clean = {};
+      for (const k of EXPORT_KEYS) {
+        if (settings[k] !== undefined) clean[k] = settings[k];
+      }
+      await chrome.storage.local.set(clean);
+      fill(await chrome.storage.local.get(['aicont_selectors', 'aicont_overlay', ...Object.values(fields).map(f2 => f2[0])]));
+      $('status').textContent = 'Settings imported.';
+      await home();
+    } catch { $('status').textContent = 'Invalid settings file.'; }
+    e.target.value = '';
+  };
+  $('history-toggle').onclick = () => {
+    const list = $('history-list');
+    const open = list.hidden;
+    list.hidden = !open;
+    $('history-toggle').setAttribute('aria-expanded', String(open));
   };
   $('refresh').onclick = () => { if (!pending) home(); };
   await home();

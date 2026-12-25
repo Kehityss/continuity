@@ -2,12 +2,11 @@
 (function () {
   'use strict';
 
-  const SITE = window.AICONT_SITE; // 'devin' | 'deepseek' | 'gemini'
-  const SITES = ['devin', 'deepseek', 'gemini'];
-  const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini' };
-  const SEND_WAIT_MS = 2000;
-  const PASTE_SETTLE_MS = 100;
-  const EXEC_FALLBACK_MS = 500;
+  const SITE = window.AICONT_SITE; // 'devin' | 'deepseek' | 'gemini' | 'chatgpt'
+  const SITES = ['devin', 'deepseek', 'gemini', 'chatgpt'];
+  const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini', chatgpt: 'ChatGPT' };
+  const EXT_VERSION = chrome.runtime.getManifest().version;
+  const SEND_WAIT_MS = 2500;
   const STREAM_POLL_MS = 500;
   const STREAM_START_GRACE_MS = 400;
 
@@ -17,8 +16,12 @@
   let btnEl = null;
   let bounceBtnEl = null;
   let selectEl = null;
+  let metaEl = null;
+  let selftestEl = null;
+  let historyListEl = null;
   let targets = []; // [{site, count}] — other sites with open tabs
   let bounceActive = false;
+  let abortBounceWait = false;
   let sending = false;
   let preview = null;
 
@@ -97,7 +100,7 @@
     settings = {
       selectors,
       overlay: Object.assign(
-        { devin: true, deepseek: true, gemini: true },
+        { devin: true, deepseek: true, gemini: true, chatgpt: true },
         stored.aicont_overlay || {}
       ),
       pos: stored.aicont_pos || {},
@@ -108,33 +111,100 @@
 
   // ---------- DOM helpers ----------
 
-  function queryAllSafe(root, sel) {
-    if (!sel) return [];
-    try {
-      return Array.from(root.querySelectorAll(sel)).filter(el => !overlayEl?.contains(el));
-    } catch (e) {
-      // One bad selector in a comma list kills the whole query;
-      // retry each part separately.
-      const out = [];
-      for (const part of sel.split(',')) {
-        try {
-          out.push(...root.querySelectorAll(part.trim()));
-        } catch (e2) { /* skip bad part */ }
+  function splitSelectorAlternatives(sel) {
+    const parts = [];
+    let cur = '';
+    let quote = null;
+    let bracket = 0;
+    let paren = 0;
+    for (const ch of String(sel || '')) {
+      if (quote) { cur += ch; if (ch === quote) quote = null; continue; }
+      if (ch === '\'' || ch === '"') { quote = ch; cur += ch; continue; }
+      if (ch === '[') { bracket += 1; cur += ch; continue; }
+      if (ch === ']' && bracket > 0) { bracket -= 1; cur += ch; continue; }
+      if (ch === '(') { paren += 1; cur += ch; continue; }
+      if (ch === ')' && paren > 0) { paren -= 1; cur += ch; continue; }
+      if (ch === ',' && bracket === 0 && paren === 0) {
+        if (cur.trim()) parts.push(cur.trim());
+        cur = '';
+        continue;
       }
-      return out.filter(el => !overlayEl?.contains(el));
+      cur += ch;
     }
+    if (cur.trim()) parts.push(cur.trim());
+    return parts;
   }
 
+  function toSelectorList(sel) {
+    if (Array.isArray(sel)) return sel;
+    return sel ? [sel] : [];
+  }
+
+  // Union of matches across every selector (arrays and comma-lists).
+  function queryAllSafe(root, sel) {
+    const out = [];
+    const seen = new Set();
+    for (const s of toSelectorList(sel)) {
+      for (const part of splitSelectorAlternatives(s)) {
+        try {
+          for (const el of root.querySelectorAll(part)) {
+            if (seen.has(el) || overlayEl?.contains(el)) continue;
+            seen.add(el);
+            out.push(el);
+          }
+        } catch (e) { /* skip bad part */ }
+      }
+    }
+    return out;
+  }
+
+  // First selector in priority order that yields a match.
   function queryFirstSafe(sel) {
-    return queryAllSafe(document, sel)[0] || null;
+    for (const s of toSelectorList(sel)) {
+      for (const part of splitSelectorAlternatives(s)) {
+        try {
+          const el = document.querySelector(part);
+          if (el && !overlayEl?.contains(el)) return el;
+        } catch (e) { /* skip bad part */ }
+      }
+    }
+    return null;
+  }
+
+  // First non-empty selector group; returns its LAST element.
+  function queryLastSafe(sel) {
+    for (const s of toSelectorList(sel)) {
+      for (const part of splitSelectorAlternatives(s)) {
+        let els;
+        try { els = queryAllSafe(document, part); }
+        catch (e) { continue; }
+        if (els.length) return els[els.length - 1];
+      }
+    }
+    return null;
+  }
+
+  function normalizeClickable(el) {
+    if (!el) return null;
+    if (el.matches && el.matches("button,[role='button']")) return el;
+    return (el.querySelector && el.querySelector("button,[role='button']")) || el;
   }
 
   function isEnabled(el) {
-    if (!el) return false;
-    if (el.disabled) return false;
-    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') {
+    const btn = normalizeClickable(el);
+    if (!btn) return false;
+    if (btn.disabled) return false;
+    if (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') {
       return false;
     }
+    const cls = btn.getAttribute && btn.getAttribute('class') || '';
+    if (/\bdisabled\b/i.test(cls)) return false;
+    try {
+      const cs = getComputedStyle(btn);
+      if (cs.pointerEvents === 'none') return false;
+      if (parseFloat(cs.opacity) < 0.35) return false;
+      if (cs.cursor === 'not-allowed') return false;
+    } catch (e) { /* no computed style — treat as enabled */ }
     return true;
   }
 
@@ -151,13 +221,13 @@
 
   function lastMessageRaw() {
     const spec = settings.selectors[SITE] || {};
-    const els = queryAllSafe(document, spec.last_assistant_message);
-    return els.length ? els[els.length - 1].textContent || '' : '';
+    const el = queryLastSafe(spec.last_assistant_message);
+    return el ? el.textContent || '' : '';
   }
 
   // Uniform cleanup for every extraction path: strip zero-width chars,
-  // normalize newlines, collapse runs, cap at 50k chars.
-  const EXTRACT_CAP = 50000;
+  // normalize newlines, collapse runs, cap at 500k chars.
+  const EXTRACT_CAP = 500000;
   function cleanExtracted(text) {
     return String(text || '')
       .replace(/[\u200B-\u200D\uFEFF]/g, '')
@@ -181,14 +251,17 @@
   //   1. per-site extractor registry (extractors.js, DOMParser snapshot)
   //   2. AX tree via chrome.debugger (opt-in: spec.use_ax_tree)
   //   3. CSS selector (original path, last resort)
-  async function extractMessage() {
+  async function extractMessageInner() {
     const spec = settings.selectors[SITE] || {};
 
     // 1. Registry extractor — cheapest, curated per host.
     try {
-      if (window.AICONT_EXTRACT && window.AICONT_EXTRACT.run) {
-        const r = window.AICONT_EXTRACT.run(location.hostname, spec);
-        if (r && r.text) return cleanExtracted(r.text);
+      const ex = window.AIContExtractors && window.AIContExtractors[SITE];
+      if (ex) {
+        const snap = new DOMParser().parseFromString(
+          document.documentElement.outerHTML, 'text/html');
+        const r = ex(snap, spec);
+        if (r && r.ok && r.text) return cleanExtracted(r.text);
       }
     } catch (e) { /* fall through to AX/selector */ }
 
@@ -213,9 +286,8 @@
     }
 
     // 3. CSS selector — the original path.
-    const els = queryAllSafe(document, spec.last_assistant_message);
-    if (!els.length) return '';
-    const el = els[els.length - 1]; // most recent assistant message
+    const el = queryLastSafe(spec.last_assistant_message);
+    if (!el) return '';
 
     const clone = el.cloneNode(true);
     for (const ns of spec.noise_selectors || []) {
@@ -226,7 +298,26 @@
     return text.trim() ? cleanExtracted(text) : '';
   }
 
+  async function extractMessage() {
+    const text = await extractMessageInner();
+    updateMeta(text);
+    return text;
+  }
+
   // ---------- paste + send (target side) ----------
+
+  function setNativeValue(el, text) {
+    try {
+      const proto = el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+      setter.call(el, text);
+    } catch (e) {
+      el.value = text;
+    }
+    dispatchInputEvents(el, text);
+  }
 
   function dispatchInputEvents(input, text) {
     input.dispatchEvent(new InputEvent('input', {
@@ -237,70 +328,160 @@
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
+  async function pasteProseMirror(input, text) {
+    input.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    input.dispatchEvent(new ClipboardEvent('paste', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    }));
+    await sleep(100);
+    if ((input.textContent || '').length > 0) return true;
+
+    try {
+      document.execCommand('insertText', false, text);
+      await sleep(100);
+    } catch (e) { /* execCommand unsupported */ }
+    return (input.textContent || '').length > 0;
+  }
+
+  async function pasteQuill(input, text) {
+    input.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    input.dispatchEvent(new ClipboardEvent('paste', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    }));
+    await sleep(150);
+    if ((input.textContent || '').length >= text.length * 0.8) return true;
+
+    try {
+      document.execCommand('insertText', false, text);
+      await sleep(100);
+    } catch (e) { /* execCommand unsupported */ }
+    if ((input.textContent || '').length >= text.length * 0.8) return true;
+
+    // Last resort for Quill: build <p> lines and fire input.
+    input.textContent = '';
+    for (const line of text.split('\n')) {
+      const p = document.createElement('p');
+      p.textContent = line || '\u200b';
+      input.appendChild(p);
+    }
+    dispatchInputEvents(input, text);
+    return (input.textContent || '').length > 0;
+  }
+
+  function clearPastedInput(input) {
+    try {
+      if (input.isContentEditable) {
+        input.textContent = '';
+      } else {
+        setNativeValue(input, '');
+      }
+      dispatchInputEvents(input, '');
+    } catch (e) { /* ignore */ }
+  }
+
   async function pasteAndSend(text) {
     const spec = settings.selectors[SITE] || {};
 
+    // (a) find the input box
     const input = queryFirstSafe(spec.input_box);
     if (!input) {
-      return { ok: false, error: `input_box not found (${spec.input_box})` };
+      return { ok: false, errorCode: 'input_box_not_found', detail: String(spec.input_box) };
     }
+
+    // (b) draft guard — never clobber an unsent draft
     const draft = input.isContentEditable ? input.textContent : input.value;
-    if (norm(draft)) return {ok: false, error: 'unsent_draft'};
-    const lines = value => String(value).replace(/\r\n?/g, '\n');
-    const matches = () => input.isConnected &&
-      lines(input.isContentEditable ? input.textContent : input.value) === lines(text);
-    const sendBtn = queryFirstSafe(spec.send_button);
-    if (!sendBtn) {
-      return { ok: false, error: `send_button not found (${spec.send_button})` };
-    }
+    if (norm(draft)) return { ok: false, errorCode: 'unsent_draft' };
 
-    // Step (a): direct value/textContent set + events.
+    const lines = (v) => String(v).replace(/\r\n?/g, '\n');
+    const matches = () => {
+      if (!input.isConnected) return false;
+      const cur = input.isContentEditable ? input.textContent : input.value;
+      return input.isContentEditable ? norm(cur) === norm(text) : lines(cur) === lines(text);
+    };
+
+    // (c) focus and paste — exact sequence per site
     input.focus();
-    if (input.isContentEditable) {
-      input.textContent = text;
-    } else {
-      input.value = text;
-    }
-    dispatchInputEvents(input, text);
-    await sleep(PASTE_SETTLE_MS);
-
-    // Step (b): for contenteditable (e.g. Gemini's Quill editor), if the
-    // send button is still disabled after ~500ms, retry via
-    // execCommand('insertText') which fires the editor's own input
-    // pipeline. Clipboard API is intentionally not used (needs a user
-    // gesture the extension does not have).
-    const started = Date.now();
-    const deadline = started + SEND_WAIT_MS;
-    let btn = queryFirstSafe(spec.send_button) || sendBtn;
-    let execTried = false;
-    while (Date.now() < deadline) {
-      if (isEnabled(btn)) break;
-      if (
-        !execTried &&
-        input.isContentEditable &&
-        Date.now() - started >= EXEC_FALLBACK_MS
-      ) {
-        execTried = true;
-        if (!matches()) return {ok:false, error:'paste_changed'};
-        try {
-          input.focus();
-          input.textContent = '';
-          document.execCommand('insertText', false, text);
-          dispatchInputEvents(input, text);
-        } catch (e) { /* execCommand unsupported — keep polling */ }
-        btn = queryFirstSafe(spec.send_button) || btn;
-        continue;
+    let pasted = false;
+    if (SITE === 'chatgpt') {
+      pasted = await pasteProseMirror(input, text);
+    } else if (SITE === 'gemini') {
+      pasted = await pasteQuill(input, text);
+    } else if (SITE === 'deepseek') {
+      if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
+        setNativeValue(input, text);
+        pasted = true;
+      } else {
+        pasted = await pasteProseMirror(input, text);
       }
+    } else { // devin
+      if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
+        setNativeValue(input, text);
+        pasted = true;
+      } else {
+        pasted = await pasteProseMirror(input, text);
+        if (!pasted) {
+          try {
+            input.focus();
+            document.execCommand('insertText', false, text);
+            await sleep(100);
+            pasted = (input.textContent || '').length > 0;
+          } catch (e) { /* unsupported */ }
+        }
+      }
+    }
+
+    // (d) paste verification
+    if (!pasted) {
+      clearPastedInput(input);
+      return { ok: false, errorCode: 'paste_failed' };
+    }
+    if (!matches()) {
+      clearPastedInput(input);
+      return { ok: false, errorCode: 'paste_changed' };
+    }
+
+    // (e) poll for an enabled send button
+    const deadline = Date.now() + SEND_WAIT_MS;
+    let btn = normalizeClickable(queryFirstSafe(spec.send_button));
+    while (Date.now() < deadline) {
+      if (btn && isEnabled(btn)) break;
       await sleep(50);
-      btn = queryFirstSafe(spec.send_button) || btn;
+      btn = normalizeClickable(queryFirstSafe(spec.send_button)) || btn;
     }
-    if (!isEnabled(btn)) {
-      return { ok: false, error: 'send_button_disabled' };
+
+    // (f) no enabled button — ChatGPT may submit with Enter
+    if (!btn || !isEnabled(btn)) {
+      if (SITE === 'chatgpt') {
+        input.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true,
+        }));
+        return { ok: true, method: 'enter' };
+      }
+      clearPastedInput(input);
+      return { ok: false, errorCode: 'send_button_disabled' };
     }
-    if (!matches() || !btn.isConnected) return {ok:false, error:'paste_changed'};
-    if (!connected()) return {ok:false, error:'disconnected'};
+
+    if (!matches() || !btn.isConnected) {
+      clearPastedInput(input);
+      return { ok: false, errorCode: 'paste_changed' };
+    }
+    if (!connected()) {
+      clearPastedInput(input);
+      return { ok: false, errorCode: 'disconnected' };
+    }
+
+    // (g) click
     btn.click();
-    return { ok: true };
+    await sleep(150);
+    return { ok: true, method: 'click' };
   }
 
   // ---------- streaming-completion detection (bounce only) ----------
@@ -323,7 +504,9 @@
 
     await sleep(STREAM_START_GRACE_MS);
     while (Date.now() < deadline) {
+      if (abortBounceWait) return { ok: false, error: 'auto-bounce stopped' };
       await sleep(STREAM_POLL_MS);
+      if (abortBounceWait) return { ok: false, error: 'auto-bounce stopped' };
       const stops = spec.stop_generating
         ? queryAllSafe(document, spec.stop_generating).filter(visibleEl)
         : [];
@@ -354,29 +537,29 @@
     const rows = [];
 
     const collect = (sel) => {
-      // Returns {els, anyInvalid}. Whole-selector query first (document
-      // order); on throw, per-part union sorted by document position.
-      try {
-        return { els: Array.from(document.querySelectorAll(sel)), anyInvalid: false };
-      } catch (e) {
-        const seen = new Set();
-        const els = [];
-        let anyInvalid = false;
-        for (const part of sel.split(',')) {
+      // Returns {els, anyInvalid}. Accepts string or array of selectors;
+      // unions matches across all of them in document order.
+      const seen = new Set();
+      const els = [];
+      let anyInvalid = false;
+      let anyValid = false;
+      for (const s of toSelectorList(sel)) {
+        for (const part of splitSelectorAlternatives(s)) {
           const p = part.trim();
           if (!p) continue;
           try {
+            anyValid = true;
             for (const el of document.querySelectorAll(p)) {
               if (!seen.has(el)) { seen.add(el); els.push(el); }
             }
           } catch (e2) { anyInvalid = true; }
         }
-        els.sort((a, b) =>
-          a === b ? 0 :
-          (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
-        );
-        return { els, anyInvalid };
       }
+      els.sort((a, b) =>
+        a === b ? 0 :
+        (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
+      );
+      return { els, anyInvalid: anyInvalid && !anyValid };
     };
 
     const testSel = (name, sel, useLast) => {
@@ -455,13 +638,15 @@
     btnEl.disabled = selectEl.disabled = !t || bounceActive || sending;
     btnEl.textContent = sending ? 'Sending…' : 'Send →';
     bounceBtnEl.disabled = !bounceActive && (!t || sending);
-    bounceBtnEl.textContent = bounceActive ? 'Stop' : 'Auto';
+    bounceBtnEl.textContent = bounceActive ? 'Stop ■' : 'Auto ▶';
     overlayEl.classList.toggle('aicont-running', bounceActive);
     if (bounceActive) overlayEl.classList.remove('aicont-mini');
   }
 
   function setBounceActive(on) {
     bounceActive = !!on;
+    if (!bounceActive) abortBounceWait = true;
+    else abortBounceWait = false;
     updateControls();
   }
 
@@ -475,6 +660,122 @@
     if (kind === 'ok') overlayEl.classList.add('aicont-ok');
   }
 
+  function pageIsDark() {
+    const el = document.body || document.documentElement;
+    const bg = getComputedStyle(el).backgroundColor;
+    const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+    if (!m) return matchMedia('(prefers-color-scheme: dark)').matches;
+    if (m[4] !== undefined && parseFloat(m[4]) === 0) {
+      return matchMedia('(prefers-color-scheme: dark)').matches;
+    }
+    const lum = (0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]) / 255;
+    return lum < 0.5;
+  }
+
+  function updateMeta(text) {
+    if (!metaEl) return;
+    const chars = (text || '').length;
+    const trimmed = (text || '').trim();
+    const words = trimmed ? trimmed.split(/\s+/).length : 0;
+    metaEl.textContent = `${chars.toLocaleString()} chars · ${words.toLocaleString()} words`;
+  }
+
+  async function copyLastReply() {
+    const text = await extractMessage();
+    if (!text) return setStatus('empty_message', 'error');
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    setStatus(`Copied ${text.length} chars`, 'ok');
+  }
+
+  async function renderHistory() {
+    if (!historyListEl) return;
+    try {
+      const stored = await chrome.storage.local.get('aicont_history');
+      const items = Array.isArray(stored.aicont_history)
+        ? stored.aicont_history.slice(0, 5) : [];
+      historyListEl.replaceChildren();
+      if (!items.length) {
+        const li = document.createElement('li');
+        li.className = 'aicont-history-empty';
+        li.textContent = 'No relays yet';
+        historyListEl.appendChild(li);
+        return;
+      }
+      for (const h of items) {
+        const li = document.createElement('li');
+        const t = new Date(h.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        li.textContent = `${LABEL[h.from] || h.from} → ${LABEL[h.to] || h.to} · ${h.chars} chars · ${t}${h.ok ? '' : ' · failed'}`;
+        historyListEl.appendChild(li);
+      }
+    } catch (e) { /* storage unavailable */ }
+  }
+
+  function renderSelfTestRows(rows) {
+    if (!selftestEl) return;
+    selftestEl.replaceChildren();
+    for (const item of rows || []) {
+      const row = document.createElement('div');
+      row.className = 'aicont-test-row';
+      const bad = item.error && item.error !== 'no matches';
+      row.dataset.status = bad ? 'error' : item.matches ? 'ok' : 'warn';
+      const name = document.createElement('span');
+      name.className = 'aicont-test-name';
+      name.textContent = item.name;
+      const meta = document.createElement('span');
+      meta.className = 'aicont-test-meta';
+      meta.textContent = item.error
+        ? (item.error === 'no matches' ? '0 matches' : item.error)
+        : `${item.matches} match${item.matches === 1 ? '' : 'es'}`;
+      const prev = document.createElement('span');
+      prev.className = 'aicont-test-preview';
+      prev.textContent = item.preview || '';
+      row.append(name, meta, prev);
+      selftestEl.appendChild(row);
+    }
+  }
+
+  async function selfTestAll() {
+    await loadSettings();
+    const out = selfTest();
+    // AX-tree row: only when the site opted in via use_ax_tree.
+    const spec = settings.selectors[SITE] || {};
+    if (spec.use_ax_tree) {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'aicont-ax-extract',
+          spec: {
+            ax_message_roles: spec.ax_message_roles,
+            ax_ignore_roles: spec.ax_ignore_roles,
+            ax_ignore_names: spec.ax_ignore_names,
+            ax_container_hint: spec.ax_container_hint,
+            ax_min_chars: spec.ax_min_chars,
+          },
+        });
+        out.rows.push({
+          name: 'ax_tree',
+          matches: res && res.ok ? (res.candidates || 0) : 0,
+          preview: res && res.ok && res.picked
+            ? res.picked.preview : (res && res.preview) || null,
+          error: res && res.ok ? null
+            : (res && res.error) || 'ax_unavailable',
+        });
+      } catch (e) {
+        out.rows.push({ name: 'ax_tree', matches: 0, preview: null,
+                        error: 'ax_unavailable' });
+      }
+    }
+    return out;
+  }
+
   function buildOverlay() {
     overlayEl = document.createElement('div');
     overlayEl.id = 'aicont-relay';
@@ -486,6 +787,11 @@
     grip.className = 'aicont-grip';
     grip.textContent = '⠿  AI Continuity';
     grip.title = 'Drag to move';
+    const verEl = document.createElement('span');
+    verEl.id = 'aicont-version';
+    verEl.className = 'aicont-version';
+    verEl.textContent = 'v' + EXT_VERSION;
+
     const minimize = document.createElement('button');
     minimize.textContent = '−';
     minimize.className = 'aicont-hide';
@@ -505,35 +811,89 @@
     mid.className = 'aicont-mid';
 
     selectEl = document.createElement('select');
+    selectEl.id = 'aicont-target';
     selectEl.className = 'aicont-target';
     selectEl.title = 'Destination';
     selectEl.setAttribute('aria-label', 'Destination');
     selectEl.addEventListener('change', updateControls);
 
     btnEl = document.createElement('button');
+    btnEl.id = 'aicont-send';
     btnEl.className = 'aicont-btn';
-    btnEl.textContent = 'Send ➜';
+    btnEl.textContent = 'Send →';
 
     bounceBtnEl = document.createElement('button');
+    bounceBtnEl.id = 'aicont-auto';
     bounceBtnEl.className = 'aicont-bounce-btn';
-    bounceBtnEl.textContent = 'Auto-bounce ▶';
+    bounceBtnEl.textContent = 'Auto ▶';
     bounceBtnEl.title = 'Exchange replies automatically';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.id = 'aicont-copy';
+    copyBtn.className = 'aicont-copy-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.title = 'Copy latest reply';
+    copyBtn.addEventListener('click', () => { void copyLastReply(); });
+
+    const checkBtn = document.createElement('button');
+    checkBtn.id = 'aicont-check';
+    checkBtn.className = 'aicont-check-btn';
+    checkBtn.textContent = 'Check this tab';
+    checkBtn.title = 'Run selector self-test on this tab';
+    checkBtn.addEventListener('click', async () => {
+      checkBtn.disabled = true;
+      try {
+        const out = await selfTestAll();
+        renderSelfTestRows(out.rows);
+      } catch (e) {
+        renderSelfTestRows([{ name: 'selftest', matches: 0,
+          error: String(e && e.message ? e.message : e) }]);
+      } finally {
+        checkBtn.disabled = false;
+      }
+    });
 
     mid.appendChild(selectEl);
     mid.appendChild(btnEl);
     mid.appendChild(bounceBtnEl);
+    mid.appendChild(copyBtn);
+    mid.appendChild(checkBtn);
+
+    metaEl = document.createElement('span');
+    metaEl.id = 'aicont-meta';
+    metaEl.className = 'aicont-meta';
 
     statusEl = document.createElement('div');
+    statusEl.id = 'aicont-status';
     statusEl.className = 'aicont-status';
-    statusEl.setAttribute('role','status');
+    statusEl.setAttribute('role', 'status');
+
+    selftestEl = document.createElement('div');
+    selftestEl.id = 'aicont-selftest';
+    selftestEl.className = 'aicont-selftest';
+
+    const historySection = document.createElement('section');
+    historySection.id = 'aicont-history';
+    historySection.className = 'aicont-history';
+    const histTitle = document.createElement('h4');
+    histTitle.textContent = 'Recent relays';
+    historyListEl = document.createElement('ul');
+    historyListEl.className = 'aicont-history-list';
+    historySection.append(histTitle, historyListEl);
 
     top.appendChild(grip);
+    top.appendChild(verEl);
     top.appendChild(minimize);
     top.appendChild(hide);
     overlayEl.appendChild(top);
     overlayEl.appendChild(mid);
+    overlayEl.appendChild(metaEl);
     overlayEl.appendChild(statusEl);
+    overlayEl.appendChild(selftestEl);
+    overlayEl.appendChild(historySection);
     document.documentElement.appendChild(overlayEl);
+    overlayEl.dataset.theme = pageIsDark() ? 'dark' : 'light';
+    void renderHistory();
 
     // Restore saved position.
     const pos = settings.pos[SITE];
@@ -592,6 +952,9 @@
         bounceBtnEl = null;
         selectEl = null;
         statusEl = null;
+        metaEl = null;
+        selftestEl = null;
+        historyListEl = null;
       }
       return;
     }
@@ -603,18 +966,47 @@
 
   // ---------- single-press flow ----------
 
-  function friendlyError(error) {
-    const line = String(error);
-    if (/unsent_draft/.test(line)) return 'The other chat has a draft. Save or clear it first.';
-    if (/paste_changed/.test(line)) return 'The pasted text changed. Nothing sent.';
-    if (/target_changed/.test(line)) return 'The other tab changed. Refresh the preview first.';
-    if (/empty.message/.test(line)) return 'Wait for a reply before sending.';
-    if (/not open|invalid_target/.test(line)) return 'Open the other chat and try again.';
-    if (/already running/.test(line)) return 'Stop the automatic exchange first.';
-    if (/disabled/.test(line)) return 'Check the other chat. Its send button is disabled.';
-    if (/not reachable|not found/.test(line)) return 'Reload the other chat and check that you are signed in.';
-    if (/stopped$/.test(line)) return 'Automatic replies stopped.';
-    return 'Check both chats before trying again.';
+  const ERROR_TEXT = {
+    receiving_end_missing: 'Target tab has no content script. Click Check this tab or reload the target tab.',
+    content_script_injection_failed: 'Could not inject into target tab. Reload the target tab and retry.',
+    content_script_outdated: 'Target tab is running an older content script. Reload it once.',
+    target_tab_discarded: 'Target tab is asleep/discarded. Reload it and retry.',
+    target_tab_not_open: 'Open the target chat in a tab first.',
+    target_url_not_supported: 'This tab is not a supported chat site.',
+    same_tab: 'Source and target are the same tab.',
+    input_box_not_found: 'Input box not found on target. Click Check this tab.',
+    send_button_disabled: 'Target send button is disabled. Clear any draft or wait for the reply to finish.',
+    send_button_not_found: 'Send button not found on target. Click Check this tab.',
+    unsent_draft: 'Target chat has an unsent draft. Clear it first.',
+    empty_message: 'No assistant reply found in this tab.',
+    paste_failed: 'Paste did not land in target input. Click Check this tab.',
+    streaming_timeout: 'Target reply did not finish in time.',
+    extractor_empty: 'Could not confidently extract the last assistant reply.',
+    // Internal codes kept for the in-page flows.
+    paste_changed: 'The pasted text changed. Nothing sent.',
+    target_changed: 'The other tab changed. Refresh the preview first.',
+    disconnected: 'Extension updated. Refresh this tab to reconnect.',
+  };
+
+  function friendlyError(err) {
+    if (err && typeof err === 'object' && err.errorCode) {
+      const label = ERROR_TEXT[err.errorCode] || 'Unknown error';
+      return `${err.errorCode}: ${label}${err.detail ? ' (' + err.detail + ')' : ''}`;
+    }
+    const raw = err && err.message ? err.message : String(err);
+    if (/unsent_draft/.test(raw)) return ERROR_TEXT.unsent_draft;
+    if (/paste_changed/.test(raw)) return ERROR_TEXT.paste_changed;
+    if (/target_changed/.test(raw)) return ERROR_TEXT.target_changed;
+    if (/empty.message/.test(raw)) return 'Wait for a reply before sending.';
+    if (/not open|invalid_target/.test(raw)) return ERROR_TEXT.target_tab_not_open;
+    if (/already running/.test(raw)) return 'Stop the automatic exchange first.';
+    if (/disabled/.test(raw)) return ERROR_TEXT.send_button_disabled;
+    if (/not reachable|not found/.test(raw)) return 'Reload the other chat and check that you are signed in.';
+    if (/stopped$/.test(raw)) return 'Automatic replies stopped.';
+    if (/Receiving end does not exist|Could not establish connection/i.test(raw)) {
+      return `receiving_end_missing: ${ERROR_TEXT.receiving_end_missing}`;
+    }
+    return `Unexpected error: ${raw}`;
   }
 
   async function sendReply(target, text, targetTabId) {
@@ -622,18 +1014,23 @@
       return {ok:false, message:'Wait for the current exchange to finish.'};
     }
     sending = true;
-    preview = null;
     updateControls();
     setStatus('Sending to ' + LABEL[target] + '…');
     try {
       const res = await chrome.runtime.sendMessage({type:'aicont-relay', site:SITE, target, text, targetTabId});
-      if (!res?.ok) throw Error(res?.error);
+      if (!res?.ok) {
+        const e = new Error(res?.errorCode || res?.error || 'relay_failed');
+        e.errorCode = res?.errorCode || null;
+        e.detail = res?.detail || null;
+        throw e;
+      }
+      preview = null;
       void savePreference('last_target_site', target);
       setStatus('Sent to ' + LABEL[target], 'ok');
       return {ok:true};
     } catch (error) {
-      setStatus(error.message, 'error');
-      return {ok:false, message:friendlyError(error.message)};
+      setStatus(error, 'error');
+      return {ok:false, message:friendlyError(error)};
     } finally {
       sending = false;
       updateControls();
@@ -700,6 +1097,7 @@
   // Escape aborts an in-flight bounce from this tab.
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && bounceActive) {
+      abortBounceWait = true;
       void notifyBackground({ type:'aicont-bounce-stop' });
     }
   });
@@ -726,6 +1124,10 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'aicont-ping') {
+      sendResponse({ ok: true, site: SITE, version: EXT_VERSION });
+      return false;
+    }
     if (msg.type === 'aicont-preview') {
       extractMessage()
         .then((text) => {
@@ -758,38 +1160,9 @@
       return true;
     }
     if (msg.type === 'aicont-selftest') {
-      (async () => {
-        await loadSettings();
-        const out = selfTest();
-        // AX-tree row: only when the site opted in via use_ax_tree.
-        const spec = settings.selectors[SITE] || {};
-        if (spec.use_ax_tree) {
-          try {
-            const res = await chrome.runtime.sendMessage({
-              type: 'aicont-ax-extract',
-              spec: {
-                ax_message_roles: spec.ax_message_roles,
-                ax_ignore_roles: spec.ax_ignore_roles,
-                ax_ignore_names: spec.ax_ignore_names,
-                ax_container_hint: spec.ax_container_hint,
-                ax_min_chars: spec.ax_min_chars,
-              },
-            });
-            out.rows.push({
-              name: 'ax_tree',
-              matches: res && res.ok ? (res.candidates || 0) : 0,
-              preview: res && res.ok && res.picked
-                ? res.picked.preview : (res && res.preview) || null,
-              error: res && res.ok ? null
-                : (res && res.error) || 'ax_unavailable',
-            });
-          } catch (e) {
-            out.rows.push({ name: 'ax_tree', matches: 0, preview: null,
-                            error: 'ax_unavailable' });
-          }
-        }
-        sendResponse(out);
-      })().catch((e) => sendResponse({ site: SITE, rows: [], error: String(e) }));
+      selfTestAll()
+        .then(sendResponse)
+        .catch((e) => sendResponse({ site: SITE, rows: [], error: String(e) }));
       return true;
     }
     if (msg.type === 'aicont-bounce-state') {
@@ -799,6 +1172,11 @@
     }
     if (msg.type === 'aicont-bounce-progress-relay') {
       // unused placeholder (progress goes via runtime message)
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg.type === 'aicont-targets-changed') {
+      if (overlayEl && !bounceActive && !sending) void refreshTargets();
       sendResponse({ ok: true });
       return false;
     }
@@ -812,6 +1190,7 @@
 
   // ---------- boot ----------
 
+  let domWaitHooked = false;
   async function syncOverlay() {
     try {
       if (!connected()) return showDisconnected();
@@ -822,14 +1201,23 @@
       return setStatus('Could not load settings. Refresh this tab.');
     }
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', ensureOverlay);
+      if (!domWaitHooked) {
+        domWaitHooked = true;
+        document.addEventListener('DOMContentLoaded', ensureOverlay, { once: true });
+      }
     } else {
       ensureOverlay();
     }
   }
 
   void syncOverlay();
-  chrome.storage.onChanged.addListener(syncOverlay);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area && area !== 'local') return;
+    if (changes.aicont_history) void renderHistory();
+    if (!changes || changes.aicont_selectors || changes.aicont_overlay || changes.streaming_timeout_ms) {
+      void syncOverlay();
+    }
+  });
   window.addEventListener('focus', () => {
     if (overlayEl && !bounceActive && !sending) refreshTargets();
   });

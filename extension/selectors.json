@@ -1,129 +1,96 @@
 {
-  "devin": {
-    "input_box": "[contenteditable='true'], textarea",
-    "send_button": "button[aria-label*='Send' i], button[type='submit'], [class*='send' i]",
-    "last_assistant_message": "[data-role='assistant'], [class*='assistant' i], [class*='markdown' i]",
-    "stop_generating": "button[aria-label*='Stop' i], [class*='stop' i]",
+  "chatgpt": {
+    "input_box": [
+      "#prompt-textarea",
+      "form div.ProseMirror[contenteditable='true']",
+      "form [contenteditable='true'][role='textbox']"
+    ],
+    "send_button": [
+      "button[data-testid='send-button']",
+      "form:has(div.ProseMirror) button[type='submit']",
+      "button[aria-label*='Send' i]",
+      "button[aria-label*='发送']"
+    ],
+    "last_assistant_message": [
+      "[data-message-author-role='assistant']",
+      "div[data-turn-key]:has(h4[data-conversation-role='assistant'])"
+    ],
+    "stop_generating": [
+      "button[data-testid='stop-button']",
+      "button[aria-label*='Stop' i]",
+      "button[aria-label*='停止']"
+    ],
     "noise_selectors": [
       "button",
-      "svg",
+      ".sr-only",
       "time",
-      "[class*='copy' i]",
-      "[class*='timestamp' i]",
-      "[class*='toolbar' i]"
-    ],
-    "use_ax_tree": false,
-    "ax_message_roles": [
-      "paragraph",
-      "StaticText",
-      "text"
-    ],
-    "ax_ignore_roles": [
-      "button",
-      "toolbar",
-      "banner",
-      "navigation",
-      "complementary",
-      "alert"
-    ],
-    "ax_ignore_names": [
-      "Stop generating",
-      "Stop",
-      "Copy",
-      "Regenerate",
-      "Share",
-      "Good response",
-      "Read aloud",
-      "Edit",
-      "Timestamp"
-    ],
-    "ax_container_hint": "",
-    "ax_min_chars": 20
-  },
-  "deepseek": {
-    "input_box": "#chat-input",
-    "send_button": "[class*='send' i], button[aria-label*='Send' i], .ds-icon-button",
-    "last_assistant_message": ".ds-markdown, [class*='markdown' i]",
-    "stop_generating": "[class*='stop' i], button[aria-label*='Stop' i]",
-    "noise_selectors": [
-      "button",
-      "svg",
-      "time",
-      "[class*='copy' i]",
-      "[class*='timestamp' i]",
-      "[class*='toolbar' i]"
-    ],
-    "use_ax_tree": false,
-    "ax_message_roles": [
-      "paragraph",
-      "StaticText",
-      "text"
-    ],
-    "ax_ignore_roles": [
-      "button",
-      "toolbar",
-      "banner",
-      "navigation",
-      "complementary",
-      "alert"
-    ],
-    "ax_ignore_names": [
-      "Stop generating",
-      "Stop",
-      "Copy",
-      "Regenerate",
-      "Share",
-      "Good response",
-      "Read aloud",
-      "Edit",
-      "Timestamp"
-    ],
-    "ax_container_hint": "",
-    "ax_min_chars": 20
+      "h4[data-conversation-role='assistant']"
+    ]
   },
   "gemini": {
-    "input_box": "rich-textarea div[contenteditable='true'], .ql-editor[contenteditable='true'], div[contenteditable='true']",
-    "send_button": "button[aria-label*='Send' i], button[aria-label*='send message' i], [class*='send' i]",
-    "last_assistant_message": "model-response, [class*='model-response' i], message-content",
-    "stop_generating": "button[aria-label*='Stop' i], button[aria-label*='stop' i]",
+    "input_box": [
+      ".ql-editor",
+      "rich-textarea [contenteditable='true']",
+      "[contenteditable='true'][role='textbox']"
+    ],
+    "send_button": [
+      "button.mat-mdc-icon-button[aria-label='Send message']",
+      "button.mat-mdc-icon-button[aria-label*='Send' i]",
+      "button.mat-mdc-icon-button:has(mat-icon[fonticon='arrow_upward'])",
+      "button.mat-mdc-icon-button:has(mat-icon[data-mat-icon-name='arrow_upward'])",
+      "button.mat-mdc-icon-button.send-button"
+    ],
+    "last_assistant_message": [
+      "model-response",
+      "message-content",
+      "[data-test-id*='model-response']",
+      ".model-response-text"
+    ],
+    "stop_generating": [
+      "button:has(mat-icon[data-mat-icon-name='stop'])",
+      "button[aria-label*='Stop' i]"
+    ],
+    "noise_selectors": ["button", "mat-icon", "time", ".response-footer"]
+  },
+  "deepseek": {
+    "input_box": ["#chat-input"],
+    "send_button": [
+      "div[role='button'].ds-button--primary",
+      "div[role='button'].ds-button--circle",
+      "button.ds-button--primary"
+    ],
+    "last_assistant_message": [".ds-markdown"],
+    "stop_generating": [
+      "button[aria-label*='Stop' i]",
+      "div[role='button'][aria-label*='Stop']"
+    ],
     "noise_selectors": [
+      ".ds-think-content",
+      ".ds-markdown-thinking",
       "button",
-      "svg",
-      "time",
-      "[class*='copy' i]",
-      "[class*='regenerate' i]",
-      "[class*='share' i]",
-      "[class*='thumb' i]",
-      "[class*='citation' i]",
-      "[class*='source' i]",
-      "[class*='draft' i]"
+      "svg"
+    ]
+  },
+  "devin": {
+    "input_box": [
+      "textarea[placeholder]",
+      "[contenteditable='true'][role='textbox']",
+      "[data-slot='composer'] [contenteditable='true']",
+      "div.ProseMirror"
     ],
-    "use_ax_tree": false,
-    "ax_message_roles": [
-      "paragraph",
-      "StaticText",
-      "text"
+    "send_button": [
+      "button[type='submit']",
+      "button[aria-label*='Send' i]",
+      "[data-slot='send'] button"
     ],
-    "ax_ignore_roles": [
-      "button",
-      "toolbar",
-      "banner",
-      "navigation",
-      "complementary",
-      "alert"
+    "last_assistant_message": [
+      "[data-slot='message']",
+      "[data-slot='thread-column'] > *"
     ],
-    "ax_ignore_names": [
-      "Stop generating",
-      "Stop",
-      "Copy",
-      "Regenerate",
-      "Share",
-      "Good response",
-      "Read aloud",
-      "Edit",
-      "Timestamp"
+    "stop_generating": [
+      "button[aria-label*='Stop' i]",
+      "button[aria-label*='Cancel' i]"
     ],
-    "ax_container_hint": "",
-    "ax_min_chars": 20
+    "noise_selectors": ["button", "svg", "time"]
   }
 }
