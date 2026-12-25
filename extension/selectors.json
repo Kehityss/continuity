@@ -38,7 +38,9 @@
       "button.mat-mdc-icon-button[aria-label*='Send' i]",
       "button.mat-mdc-icon-button:has(mat-icon[fonticon='arrow_upward'])",
       "button.mat-mdc-icon-button:has(mat-icon[data-mat-icon-name='arrow_upward'])",
-      "button.mat-mdc-icon-button.send-button"
+      "button.mat-mdc-icon-button.send-button",
+      "button[aria-label*='Send' i]",
+      "button.send-button"
     ],
     "last_assistant_message": [
       "model-response",
@@ -53,16 +55,28 @@
     "noise_selectors": ["button", "mat-icon", "time", ".response-footer"]
   },
   "deepseek": {
-    "input_box": ["#chat-input"],
+    "input_box": [
+      "#chat-input",
+      "textarea[placeholder*='DeepSeek' i]",
+      "textarea"
+    ],
     "send_button": [
       "div[role='button'].ds-button--primary",
       "div[role='button'].ds-button--circle",
-      "button.ds-button--primary"
+      "button.ds-button--primary",
+      ".ds-icon-button",
+      "div[role='button'][aria-label*='Send' i]",
+      "button[aria-label*='Send' i]",
+      "[class*='send' i]"
     ],
-    "last_assistant_message": [".ds-markdown"],
+    "last_assistant_message": [
+      ".ds-markdown",
+      "[class*='markdown' i]"
+    ],
     "stop_generating": [
       "button[aria-label*='Stop' i]",
-      "div[role='button'][aria-label*='Stop']"
+      "div[role='button'][aria-label*='Stop']",
+      "[class*='stop' i]"
     ],
     "noise_selectors": [
       ".ds-think-content",
@@ -76,20 +90,30 @@
       "textarea[placeholder]",
       "[contenteditable='true'][role='textbox']",
       "[data-slot='composer'] [contenteditable='true']",
-      "div.ProseMirror"
+      "div.ProseMirror",
+      "[contenteditable='true']",
+      "textarea"
     ],
     "send_button": [
       "button[type='submit']",
       "button[aria-label*='Send' i]",
-      "[data-slot='send'] button"
+      "[data-slot='send'] button",
+      "[class*='send' i]"
     ],
     "last_assistant_message": [
+      "[data-message-author='devin'] .prose-main",
+      "[data-message-author='devin']",
+      ".prose-main",
+      "[data-role='assistant']",
       "[data-slot='message']",
-      "[data-slot='thread-column'] > *"
+      "[data-slot='thread-column'] > *",
+      "[class*='assistant' i]",
+      "[class*='markdown' i]"
     ],
     "stop_generating": [
       "button[aria-label*='Stop' i]",
-      "button[aria-label*='Cancel' i]"
+      "button[aria-label*='Cancel' i]",
+      "[class*='stop' i]"
     ],
     "noise_selectors": ["button", "svg", "time"]
   }

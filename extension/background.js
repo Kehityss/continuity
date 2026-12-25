@@ -352,7 +352,19 @@ async function runBounce(originTab, originSite, targetTab, targetSite, firstText
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
 
-  // Overlay asks which other sites currently have open tabs.
+  // Overlay or popup asks which other sites currently have open tabs.
+  if (msg.type === 'aicont-ensure-tab') {
+    (async () => {
+      const tabId = msg.tabId || (sender.tab && sender.tab.id);
+      if (!tabId) { sendResponse({ ok: false, errorCode: 'target_tab_not_open' }); return; }
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const site = tab && siteOfUrl(tab.url);
+      if (!site) { sendResponse({ ok: false, errorCode: 'target_url_not_supported' }); return; }
+      sendResponse(await ensureContentScript(tabId, site));
+    })();
+    return true;
+  }
+
   if (msg.type === 'aicont-targets') {
     (async () => {
       const fromSite = siteOfUrl(sender.tab && sender.tab.url);

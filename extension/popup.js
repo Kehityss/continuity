@@ -39,7 +39,12 @@ async function home() {
   if (from) {
     $('from').innerHTML = badge(from) + nameOf(from) + ' · Latest reply';
     try { reply = await chrome.tabs.sendMessage(tab.id, {type:'aicont-preview'}); }
-    catch { /* The tab may predate the extension installation. */ }
+    catch {
+      const ens = await chrome.runtime.sendMessage({type:'aicont-ensure-tab', tabId: tab.id}).catch(() => null);
+      if (ens?.ok) {
+        try { reply = await chrome.tabs.sendMessage(tab.id, {type:'aicont-preview'}); } catch { /* ignore */ }
+      }
+    }
     $('preview').textContent = !reply ? 'Reload this chat tab to connect it.' :
       reply.preview || 'Wait for an answer, then press refresh.';
     const txt = reply?.preview || '';
@@ -95,9 +100,9 @@ async function home() {
         type:'aicont-share', target:selected, targetTabId:open(selected)[0].id, revision:reply.revision
       });
       notice(result?.ok ? 'Sent to ' + nameOf(selected) + '.' :
-        result?.message || 'Check both chats before trying again.', !result?.ok);
-    } catch {
-      notice('Check the other chat before trying again.', true);
+        result?.message || 'Send failed. Click Check this tab.', !result?.ok);
+    } catch (e) {
+      notice('Relay unavailable: reload this chat tab (' + String(e?.message || e) + ').', true);
     } finally {
       pending = false;
     }

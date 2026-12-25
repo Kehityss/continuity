@@ -79,6 +79,19 @@
     }
   }
 
+  function mergeSelectorSpec(defSpec, savedSpec) {
+    const out = Object.assign({}, defSpec || {});
+    for (const [k, v] of Object.entries(savedSpec || {})) {
+      if (typeof v === 'boolean' || typeof v === 'number') { out[k] = v; continue; }
+      const merged = [];
+      for (const item of [...toSelectorList(v), ...toSelectorList(out[k])]) {
+        if (item && !merged.includes(item)) merged.push(item);
+      }
+      out[k] = merged.length ? merged : out[k];
+    }
+    return out;
+  }
+
   async function loadSettings() {
     const stored = await chrome.storage.local.get([
       'aicont_selectors',
@@ -91,11 +104,7 @@
     const saved = stored.aicont_selectors || {};
     const selectors = {};
     for (const site of SITES) {
-      selectors[site] = Object.assign(
-        {},
-        defaults[site] || {},
-        saved[site] || {}
-      );
+      selectors[site] = mergeSelectorSpec(defaults[site], saved[site]);
     }
     settings = {
       selectors,
@@ -158,27 +167,38 @@
     return out;
   }
 
-  // First selector in priority order that yields a match.
+  // First selector in priority order that yields a visible match
+  // (falling back to first non-overlay match if none are visible).
   function queryFirstSafe(sel) {
+    let fallback = null;
     for (const s of toSelectorList(sel)) {
       for (const part of splitSelectorAlternatives(s)) {
         try {
-          const el = document.querySelector(part);
-          if (el && !overlayEl?.contains(el)) return el;
+          for (const el of document.querySelectorAll(part)) {
+            if (overlayEl?.contains(el)) continue;
+            if (visibleEl(el)) return el;
+            if (!fallback) fallback = el;
+          }
         } catch (e) { /* skip bad part */ }
       }
     }
-    return null;
+    return fallback;
   }
 
-  // First non-empty selector group; returns its LAST element.
+  // First non-empty selector group; returns its LAST visible element
+  // (falling back to last match if none have layout rects).
   function queryLastSafe(sel) {
     for (const s of toSelectorList(sel)) {
       for (const part of splitSelectorAlternatives(s)) {
         let els;
         try { els = queryAllSafe(document, part); }
         catch (e) { continue; }
-        if (els.length) return els[els.length - 1];
+        if (els.length) {
+          for (let i = els.length - 1; i >= 0; i--) {
+            if (visibleEl(els[i])) return els[i];
+          }
+          return els[els.length - 1];
+        }
       }
     }
     return null;
@@ -328,8 +348,21 @@
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
+  function selectEditableEnd(el) {
+    try {
+      el.focus();
+      const sel = window.getSelection();
+      if (!sel) return;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (e) { /* ignore */ }
+  }
+
   async function pasteProseMirror(input, text) {
-    input.focus();
+    selectEditableEnd(input);
     const dt = new DataTransfer();
     dt.setData('text/plain', text);
     input.dispatchEvent(new ClipboardEvent('paste', {
@@ -341,14 +374,19 @@
     if ((input.textContent || '').length > 0) return true;
 
     try {
+      selectEditableEnd(input);
       document.execCommand('insertText', false, text);
       await sleep(100);
     } catch (e) { /* execCommand unsupported */ }
+    if ((input.textContent || '').length > 0) return true;
+
+    input.textContent = text;
+    dispatchInputEvents(input, text);
     return (input.textContent || '').length > 0;
   }
 
   async function pasteQuill(input, text) {
-    input.focus();
+    selectEditableEnd(input);
     const dt = new DataTransfer();
     dt.setData('text/plain', text);
     input.dispatchEvent(new ClipboardEvent('paste', {
@@ -360,6 +398,7 @@
     if ((input.textContent || '').length >= text.length * 0.8) return true;
 
     try {
+      selectEditableEnd(input);
       document.execCommand('insertText', false, text);
       await sleep(100);
     } catch (e) { /* execCommand unsupported */ }

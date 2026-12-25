@@ -267,11 +267,14 @@
     return { ok: false, errorCode: 'extractor_empty', filtered: [] };
   }
 
-  // ---- Devin: best-effort — last visible [data-slot="message"] or
-  // [data-slot="thread-column"] > * with text.
+  // ---- Devin: live app.devin.ai turns plus [data-slot] fallback.
   function devin(doc, spec) {
     const s = spec || {};
     const sels = [
+      "[data-message-author='devin'] .prose-main",
+      "[data-message-author='devin']",
+      '.prose-main',
+      "[data-role='assistant']",
       '[data-slot=\'message\']',
       '[data-slot=\'thread-column\'] > *',
     ];
