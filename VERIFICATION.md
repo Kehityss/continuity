@@ -253,6 +253,38 @@ orchestrator, no parallel steps, sequential execution preserved:
 - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
   **121 tests, all pass, 0 skips** (~8.1s).
 
+## Fan-out addendum (v0.9.0)
+
+Parent/child fan-out with join steps — the orchestrator primitive:
+
+- `tasks.parent_id TEXT` (nullable) + `steps.is_join` via the
+  idempotent migration; v0.1–v0.8 dbs open unchanged.
+- `submit --parent TASK_ID` (parent must exist; ancestor chain checked
+  defensively against cycles) and `submit --join IDX` (repeatable).
+  Children are ordinary tasks — role/validate/approval/deps unchanged;
+  nesting allowed, depth uncapped but untested.
+- Join steps make no provider call and write no checkpoint. Drive
+  loop: all children terminal+done (or zero children) →
+  `mark_join_done` (fenced, no checkpoint); any child failed →
+  `--on-step-failure` policy (`fail` default → join+task fail;
+  `continue` → join `skipped`, dependents skip via dep gating);
+  any child non-terminal → parent parks `waiting` at
+  `now + --join-poll` (default 5s, clamped 0.1–300s), lease released.
+- `--on-step-failure continue` is new and also applies to
+  provider-exhausted steps (marked skipped rather than failing task).
+- `status <id>` adds `parent_id`, `children.{total,by_status}`, and
+  per-step `join`; `status --parent ID` lists children.
+- `tests/test_fanout.py` (13 tests): v0.8 migration idempotency,
+  3-child join, child-fail default/continue policies, approval-gated
+  child blocking the join, zero-children join, nesting, join fencing,
+  restart survival, missing-parent/cycle rejection, CLI submit+status,
+  and a two-role-worker fan-out with zero cross-claiming.
+
+- `python -m unittest discover -s tests` → **134 tests, 133 pass,
+  1 opt-in Ollama skip, 0 failures** (~6.0s).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **134 tests, all pass, 0 skips** (~8.3s).
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama

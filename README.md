@@ -1,4 +1,4 @@
-# AI-Continuity v0.8.0
+# AI-Continuity v0.9.0
 
 A zero-extra-cost, stdlib-only task continuity layer: durable task/checkpoint
 state, atomic cross-process claims with bounded leases and owner fencing,
@@ -364,6 +364,56 @@ attempts/day. A realistic pool is **4–8 active inference workers** with
 the rest parked or polling lightly — there is deliberately no
 worker-count cap in code; size it to your provider budget.
 
+### Fan-out (parent/child joins)
+
+A task can spawn **child tasks** and wait on them at a **join step** —
+the primitive for map/reduce-style pipelines across specialized workers.
+Children are ordinary tasks: role, validation, approval gates and
+dependency gating all behave exactly as for top-level tasks, and a child
+may itself be a parent (nesting works; depth is uncapped in code but
+deep nesting is untested).
+
+```powershell
+# Parent: setup, join barrier, then a summary step
+python -B -m aicont.cli submit --db $db --goal 'Review pipeline' `
+  --step 'Collect diffs' --step 'join' --join 1 --step 'Summarize reviews'
+# Children fan out to roles
+python -B -m aicont.cli submit --db $db --goal 'Review auth diff' `
+  --step 'Check auth changes' --role reviewer --parent PARENT_ID
+python -B -m aicont.cli submit --db $db --goal 'Review UI diff' `
+  --step 'Check UI changes' --role reviewer --parent PARENT_ID
+```
+
+Semantics:
+
+- `--parent TASK_ID` requires the parent to exist (unknown id → submit
+  error; cycles are impossible through the API and the ancestor chain
+  is checked defensively). `tasks.parent_id` is an additive column —
+  old databases migrate unchanged.
+- `--join IDX` marks step IDX as a join: **no provider call, no
+  checkpoint**. When the drive loop reaches it:
+  - every child `done` (or no children at all — an empty fan-out joins
+    immediately) → join step `done`, execution continues;
+  - any child `failed` → the task's failure policy applies: default
+    `fail` marks the join failed and fails the task; `--on-step-failure
+    continue` marks the join `skipped`, so its dependents skip via dep
+    gating and independent steps still run;
+  - any child still non-terminal (`pending`/`running`/`waiting`/
+    `awaiting_approval`/`handoff`) → the parent parks as `waiting` with
+    `next_retry_at = now + --join-poll` (default 5s, clamped 0.1–300s)
+    and **holds no lease** while parked — the polling loop re-checks.
+    Join waits survive restarts.
+- `--on-step-failure continue` also applies to ordinary steps whose
+  provider attempts are exhausted: the step is `skipped` instead of
+  failing the task.
+- `status <parent_id>` shows `children.total` + `by_status` counts and
+  per-step `join` flags; `status --parent ID` lists the children.
+
+Fan-out scales with **workers, not children**: the v0.8.0 swarm ceiling
+still applies (4–8 active inference workers on a typical PC; 25
+attempts/day per remote adapter). A parent parked at a join consumes no
+provider budget — only its children's steps do.
+
 ### Quotas and continuity
 
 Workers reserve calls in SQLite under a write lock before inference.
@@ -543,15 +593,18 @@ tests/test_contention.py Claim-race backoff, contention metrics
 tests/test_branching.py   Dependency gating, skipped steps, migration
 tests/test_defaults.py    Default DB path, env precedence, path warnings
 tests/test_swarm.py       Roles, profiles, role-filtered claiming
+tests/test_fanout.py      Parent/child fan-out, join steps, nesting
 ```
 
 ## Remaining gaps
 
 - Steps are sequential only — dependency gating (`depends_on` →
-  `skipped`) and role tagging are implemented, but there is still no
-  true parallel execution within a task, no fan-out orchestrator, and
-  no conditions beyond dep status. The swarm pattern is N independent
-  `run` processes, not coordinated agents.
+  `skipped`), role tagging, and parent/child fan-out with join steps
+  are implemented, but there is still no true parallel execution
+  within a task and no conditions beyond dep/join status. No
+  condition/loop/retry-per-child policy, and no cross-child data
+  passing beyond the existing checkpoint references — a join step
+  produces no synthesized output of its own.
 - Validators are declarative pattern checks, not semantic correctness —
   a spec can pass wrong output; `py_allow` constrains shape, not behavior.
 - No exactly-once side effects (see above) — no idempotency keys handed to

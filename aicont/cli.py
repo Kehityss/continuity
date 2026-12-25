@@ -133,9 +133,16 @@ def cmd_submit(args) -> int:
                 dependencies[idx] = [int(d) for d in dep_s.split(",") if d.strip()]
             except ValueError:
                 raise ValueError("--depends-on deps must be integer indices") from None
+        join_steps = set()
+        for item in args.join or []:
+            if not item.strip().isdigit() or int(item) >= len(args.step):
+                raise ValueError("--join expects a 0-based step index in range")
+            join_steps.add(int(item))
         steps = []
         for i, s in enumerate(args.step):
             step = {"prompt": s, "approval": i in gated}
+            if i in join_steps:
+                step["join"] = True
             # Explicit --validate wins; the role profile supplies the
             # default spec for steps that don't name one.
             spec = validations.get(i, profile_spec)
@@ -146,9 +153,10 @@ def cmd_submit(args) -> int:
             steps.append(step)
         task_id = store.create_task(args.goal, steps, route=route, context=context,
                                     complexity=args.complexity,
-                                    role=args.role).id
+                                    role=args.role,
+                                    parent_id=args.parent).id
         print(json.dumps({"task_id": task_id, "steps": len(args.step),
-                          "role": args.role}))
+                          "role": args.role, "parent_id": args.parent}))
         return 0
     finally:
         store.close()
@@ -184,7 +192,9 @@ def cmd_run(args) -> int:
                                   max_validate_retries=(
                                       args.max_validate_retries
                                       if args.max_validate_retries is not None
-                                      else mvr_default))
+                                      else mvr_default),
+                                  on_step_failure=args.on_step_failure,
+                                  join_poll_secs=args.join_poll)
             status = TaskRunner(store, reg, config).run_task(task.id, due_only=True)
             if args.publish:
                 vault.publish(store)
@@ -199,7 +209,9 @@ def cmd_run(args) -> int:
                           max_validate_retries=(
                               args.max_validate_retries
                               if args.max_validate_retries is not None
-                              else mvr_default))
+                              else mvr_default),
+                          on_step_failure=args.on_step_failure,
+                          join_poll_secs=args.join_poll)
     runner = TaskRunner(store, ProviderRegistry(), config, registry_for=registry_for)
     if args.once or args.one_step:
         ran = runner.run_due(role=args.role)
@@ -225,14 +237,17 @@ def cmd_status(args) -> int:
     store = _store(args)
     if args.task_id:
         t = store.get_task(args.task_id)
+        counts = store.child_status_counts(t.id)
         print(json.dumps({
             "id": t.id, "goal": t.goal, "status": t.status, "route": t.route,
-            "role": t.role,
+            "role": t.role, "parent_id": t.parent_id,
+            "children": {"total": sum(counts.values()), "by_status": counts},
             "current_step": t.current_step, "attempts": t.attempts, "handoff_to": t.handoff_to,
             "pending_approval": store.pending_approval(t.id),
             "steps": [
                 {"idx": s["idx"], "status": s["status"],
                  "skipped": s["status"] == "skipped",
+                 "join": bool(s.get("is_join")),
                  "depends_on": (json.loads(s["depends_on"])
                                 if s.get("depends_on") else []),
                  "validate_spec": s["validate_spec"][:160],
@@ -243,13 +258,16 @@ def cmd_status(args) -> int:
             "next_retry_at": t.next_retry_at, "last_error": t.last_error,
         } if t else {"error": "not found"}))
     else:
-        tasks = [
+        if args.parent:
+            tasks = store.children(args.parent)
+        else:
+            tasks = store.list_tasks(role=args.role)
+        print(json.dumps({"tasks": [
             {"id": t.id, "status": t.status, "step": t.current_step,
              "attempts": t.attempts, "goal": t.goal[:60], "route": t.route,
-             "role": t.role}
-            for t in store.list_tasks(role=args.role)
-        ]
-        print(json.dumps({"tasks": tasks}, indent=2))
+             "role": t.role, "parent_id": t.parent_id}
+            for t in tasks
+        ]}, indent=2))
     store.close()
     return 0
 
@@ -415,6 +433,12 @@ def main(argv=None) -> int:
     sp.add_argument("--role", default=None, metavar="NAME",
                     help="worker role tag (lowercase [a-z0-9_-], 1-32 chars); "
                          "only workers run --role NAME (or no role) claim it")
+    sp.add_argument("--parent", default=None, metavar="TASK_ID",
+                    help="make this a child of an existing task (fan-out)")
+    sp.add_argument("--join", action="append", default=[], metavar="IDX",
+                    help="0-based step index that joins on child tasks: "
+                         "no provider call, no checkpoint; parks as waiting "
+                         "until children finish")
     sp.set_defaults(fn=cmd_submit)
 
     sp = sub.add_parser("run"); add_db(sp)
@@ -432,6 +456,14 @@ def main(argv=None) -> int:
     sp.add_argument("--role", default=None, metavar="NAME",
                     help="claim only tasks tagged with this role plus unroled "
                          "tasks; omit to claim anything")
+    sp.add_argument("--on-step-failure", choices=("fail", "continue"),
+                    default="fail",
+                    help="fail (default): a terminal step failure fails the "
+                         "task; continue: mark it skipped so dependents skip "
+                         "and independent steps still run")
+    sp.add_argument("--join-poll", type=float, default=5.0, metavar="SECS",
+                    help="seconds between join-step re-checks while children "
+                         "are unfinished (clamped to 0.1-300)")
     sp.add_argument("--publish", action="store_true", help="update the vault status note")
     sp.add_argument("--poll", type=float, default=5.0)
     sp.set_defaults(fn=cmd_run)
@@ -440,6 +472,8 @@ def main(argv=None) -> int:
     sp.add_argument("task_id", nargs="?")
     sp.add_argument("--role", default=None, metavar="NAME",
                     help="list only tasks for this role plus unroled tasks")
+    sp.add_argument("--parent", default=None, metavar="TASK_ID",
+                    help="list the child tasks of TASK_ID")
     sp.set_defaults(fn=cmd_status)
 
     sp = sub.add_parser("result"); add_db(sp)

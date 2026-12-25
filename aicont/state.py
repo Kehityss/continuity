@@ -111,6 +111,7 @@ TASK_COLUMNS = {
     "complexity": "TEXT NOT NULL DEFAULT 'simple'",
     "contended_count": "INTEGER NOT NULL DEFAULT 0",
     "role": "TEXT",
+    "parent_id": "TEXT",
 }
 
 # Worker role names: lowercase slug, 1..32 chars. NULL role = anyone.
@@ -142,6 +143,7 @@ STEP_COLUMNS = {
     "validate_retries": "INTEGER NOT NULL DEFAULT 0",
     "validate_error": "TEXT",
     "depends_on": "TEXT",
+    "is_join": "INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -178,6 +180,7 @@ class Task:
     complexity: str = "simple"
     contended_count: int = 0
     role: Optional[str] = None
+    parent_id: Optional[str] = None
 
 
 class StateStore:
@@ -442,20 +445,37 @@ class StateStore:
 
     def create_task(self, goal: str, steps: list, *, route: str = "legacy",
                     context: str = "", complexity: str = "simple",
-                    role: Optional[str] = None) -> Task:
+                    role: Optional[str] = None,
+                    parent_id: Optional[str] = None) -> Task:
         if complexity not in ("simple", "complex"):
             raise ValueError("invalid complexity")
         if route not in ("legacy", "simulate", "local", "public") or (context and route != "local"):
             raise ValueError("invalid route or context policy")
         if role is not None and not valid_role(role):
             raise ValueError("invalid role (lowercase [a-z0-9_-], 1-32 chars)")
+        if parent_id is not None:
+            if self.get_task(parent_id) is None:
+                raise ValueError("parent task not found")
+            # Defensive: the existing ancestor chain must be acyclic.
+            # (A brand-new task id cannot appear in it, so no reparent
+            # cycle is reachable through this API.)
+            seen = set()
+            cur: Optional[str] = parent_id
+            while cur is not None:
+                if cur in seen:
+                    raise ValueError("parent chain contains a cycle")
+                seen.add(cur)
+                row = self._conn.execute(
+                    "SELECT parent_id FROM tasks WHERE id = ?", (cur,)
+                ).fetchone()
+                cur = row["parent_id"] if row else None
         task_id = uuid.uuid4().hex[:16]
         now = time.time()
         with self._conn:
             self._conn.execute(
-                "INSERT INTO tasks (id, goal, status, created_at, updated_at, route, context, complexity, role)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (task_id, goal, TASK_PENDING, now, now, route, context, complexity, role),
+                "INSERT INTO tasks (id, goal, status, created_at, updated_at, route, context, complexity, role, parent_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, goal, TASK_PENDING, now, now, route, context, complexity, role, parent_id),
             )
             for idx, item in enumerate(steps):
                 # Steps may be plain prompt strings or dicts:
@@ -463,9 +483,11 @@ class StateStore:
                 #    "validate": "nonempty,maxlen=100"}
                 vspec = ""
                 deps_json = None
+                is_join = 0
                 if isinstance(item, dict):
                     prompt = str(item.get("prompt", ""))
                     needs = 1 if item.get("approval") else 0
+                    is_join = 1 if item.get("join") else 0
                     if item.get("validate"):
                         vspec = canonical_spec(str(item["validate"]))
                     raw_deps = item.get("depends_on") or []
@@ -480,8 +502,8 @@ class StateStore:
                     prompt, needs = str(item), 0
                 self._conn.execute(
                     "INSERT INTO steps (task_id, idx, prompt, needs_approval,"
-                    " validate_spec, depends_on) VALUES (?, ?, ?, ?, ?, ?)",
-                    (task_id, idx, prompt, needs, vspec, deps_json),
+                    " validate_spec, depends_on, is_join) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (task_id, idx, prompt, needs, vspec, deps_json, is_join),
                 )
         return self.get_task(task_id)  # type: ignore[return-value]
 
@@ -506,6 +528,21 @@ class StateStore:
         sql += " ORDER BY created_at"
         rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_task(r) for r in rows]  # type: ignore[misc]
+
+    def children(self, parent_id: str) -> list[Task]:
+        rows = self._conn.execute(
+            "SELECT * FROM tasks WHERE parent_id = ? ORDER BY created_at",
+            (parent_id,),
+        ).fetchall()
+        return [self._row_to_task(r) for r in rows]  # type: ignore[misc]
+
+    def child_status_counts(self, parent_id: str) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS n FROM tasks WHERE parent_id = ?"
+            " GROUP BY status",
+            (parent_id,),
+        ).fetchall()
+        return {r["status"]: int(r["n"]) for r in rows}
 
     def due_tasks(self, now: Optional[float] = None,
                   role: Optional[str] = None) -> list[Task]:
@@ -885,6 +922,34 @@ class StateStore:
                 (STEP_SKIPPED, task_id, idx, STEP_PENDING),
             )
 
+    def mark_join_done(
+        self, task_id: str, idx: int, fence: Fence
+    ) -> None:
+        """Complete a join step: fenced like every step mutation, but —
+        unlike mark_step_done — writes no checkpoint and no provider
+        output, since a join makes no provider call."""
+        frag, params = self._fence_sql(fence)
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            vcur = self._conn.execute(
+                "SELECT 1 FROM tasks WHERE id = ?" + frag + " LIMIT 1",
+                (task_id, *params),
+            )
+            if vcur.fetchone() is None:
+                raise LeaseLostError("lease lost or fenced out")
+            self._conn.execute(
+                "UPDATE steps SET status = ?, attempts = attempts + 1,"
+                " validate_error = NULL"
+                " WHERE task_id = ? AND idx = ? AND status = ?",
+                (STEP_DONE, task_id, idx, STEP_PENDING),
+            )
+            tcur = self._conn.execute(
+                "UPDATE tasks SET current_step = ?, attempts = 0,"
+                " last_error = NULL, updated_at = ? WHERE id = ?" + frag,
+                (idx + 1, time.time(), task_id, *params),
+            )
+            self._check_fence(tcur)
+
     def mark_step_failed(
         self, task_id: str, idx: int, fence: Optional[Fence] = None
     ) -> None:
@@ -950,4 +1015,7 @@ class StateStore:
                 else 0
             ),
             role=row["role"] if "role" in row.keys() else None,
+            parent_id=(
+                row["parent_id"] if "parent_id" in row.keys() else None
+            ),
         )

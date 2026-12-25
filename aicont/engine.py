@@ -83,6 +83,16 @@ class RunnerConfig:
     # "retry": discard bad checkpoint and re-run via bounded backoff.
     # "park":  keep the output, convert the step to an approval gate.
     on_validate_fail: str = "retry"
+    # "fail" (default): a terminal step failure fails the task — today's
+    # behavior. "continue": the failed step is marked skipped instead;
+    # dependents of it are skipped by dep gating and independent steps
+    # still run. Applies to join steps whose children failed and to
+    # provider-exhausted steps.
+    on_step_failure: str = "fail"
+    # Poll interval when a join step waits on unfinished children.
+    # Bounded to [0.1, 300]s at use; the parent parks as `waiting` and
+    # holds no lease while it waits.
+    join_poll_secs: float = 5.0
     # Bounded jittered backoff applied when a claim race is lost, so a
     # contended runner never spins hot against another process's lease.
     contend_min_secs: float = 0.05
@@ -105,6 +115,8 @@ class TaskRunner:
         self.config = config or RunnerConfig()
         if self.config.on_validate_fail not in ("retry", "park"):
             raise ValueError("on_validate_fail must be 'retry' or 'park'")
+        if self.config.on_step_failure not in ("fail", "continue"):
+            raise ValueError("on_step_failure must be 'fail' or 'continue'")
         if self.config.max_validate_retries < 1:
             raise ValueError("max_validate_retries must be >= 1")
         # Unique per process by default; tests may pin it for determinism.
@@ -247,6 +259,31 @@ class TaskRunner:
                     self.store.mark_step_skipped(task_id, next_idx, fence)
                     continue
 
+            # Join step: fan-in barrier over child tasks. No provider
+            # call, no checkpoint. Children terminal+all done -> done;
+            # any child failed -> task failure policy; any child still
+            # running -> park as waiting and let the poll loop re-check.
+            if step.get("is_join"):
+                join = self._join_outcome(task_id)
+                if join == "waiting":
+                    poll = min(max(cfg.join_poll_secs, 0.1), 300.0)
+                    self.store.set_waiting(
+                        task_id, time.time() + poll,
+                        "join: waiting for child tasks", fence,
+                    )
+                    return TASK_WAITING
+                if join == "failed":
+                    if cfg.on_step_failure == "continue":
+                        self.store.mark_step_skipped(task_id, next_idx, fence)
+                        continue
+                    self.store.mark_step_failed(task_id, next_idx, fence)
+                    self.store.set_failed(
+                        task_id, "join: child task failed", fence
+                    )
+                    return TASK_FAILED
+                self.store.mark_join_done(task_id, next_idx, fence)
+                continue
+
             prompt = checkpoint_prompt(self.store, task, step["prompt"])
             ok, last_err, retry_at = self._run_step_with_fallback(
                 task_id, next_idx, prompt, providers, fence, deadline
@@ -263,6 +300,9 @@ class TaskRunner:
             # All providers exhausted for this step.
             attempts = self.store.bump_attempt(task_id, fence)
             if attempts >= cfg.max_step_attempts:
+                if cfg.on_step_failure == "continue":
+                    self.store.mark_step_skipped(task_id, next_idx, fence)
+                    continue
                 self.store.mark_step_failed(task_id, next_idx, fence)
                 self.store.set_failed(task_id, "step attempts exhausted", fence)
                 return TASK_FAILED
@@ -270,6 +310,19 @@ class TaskRunner:
             self.store.set_waiting(task_id, time.time() + delay,
                                    last_err, fence)
             return TASK_WAITING
+
+    def _join_outcome(self, task_id: str) -> str:
+        """Fan-in check for a join step. 'done' when every child is
+        terminal and none failed (zero children counts as done);
+        'failed' when any child failed; 'waiting' while any child is
+        still non-terminal (pending/running/waiting/awaiting_approval/
+        handoff)."""
+        counts = self.store.child_status_counts(task_id)
+        if counts.get(TASK_FAILED, 0):
+            return "failed"
+        if sum(counts.values()) == counts.get(TASK_DONE, 0):
+            return "done"
+        return "waiting"
 
     def _first_invalid_step(self, task_id: str):
         """(idx, reason, validate_retries) of the first done step whose
