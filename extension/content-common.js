@@ -9,15 +9,20 @@
   const SEND_WAIT_MS = 2000;
   const PASTE_SETTLE_MS = 100;
   const EXEC_FALLBACK_MS = 500;
+  const STREAM_POLL_MS = 500;
+  const STREAM_START_GRACE_MS = 400;
 
   let settings = { selectors: {}, overlay: {} };
   let overlayEl = null;
   let statusEl = null;
   let btnEl = null;
+  let bounceBtnEl = null;
   let selectEl = null;
   let targets = []; // [{site, count}] — other sites with open tabs
+  let bounceActive = false;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const norm = (s) => (s || '').replace(/\s+/g, '');
 
   // ---------- settings ----------
 
@@ -36,6 +41,7 @@
       'aicont_overlay',
       'aicont_pos',
       'last_target_site',
+      'streaming_timeout_ms',
     ]);
     const defaults = await fetchDefaults();
     const saved = stored.aicont_selectors || {};
@@ -55,6 +61,7 @@
       ),
       pos: stored.aicont_pos || {},
       lastTarget: stored.last_target_site || null,
+      streamingTimeoutMs: stored.streaming_timeout_ms || 60000,
     };
   }
 
@@ -90,12 +97,26 @@
     return true;
   }
 
+  function visibleEl(el) {
+    return !!(
+      el &&
+      el.getClientRects().length &&
+      !el.hidden &&
+      el.getAttribute('aria-hidden') !== 'true'
+    );
+  }
+
   // ---------- extraction (source side) ----------
+
+  function lastMessageRaw() {
+    const spec = settings.selectors[SITE] || {};
+    const els = queryAllSafe(document, spec.last_assistant_message);
+    return els.length ? els[els.length - 1].textContent || '' : '';
+  }
 
   function extractMessage() {
     const spec = settings.selectors[SITE] || {};
-    const sel = spec.last_assistant_message;
-    const els = queryAllSafe(document, sel);
+    const els = queryAllSafe(document, spec.last_assistant_message);
     if (!els.length) return '';
     const el = els[els.length - 1]; // most recent assistant message
 
@@ -183,6 +204,108 @@
     return { ok: true };
   }
 
+  // ---------- streaming-completion detection (bounce only) ----------
+
+  // Wait until the in-flight response finishes. Done when EITHER:
+  //  (a) the stop_generating indicator was seen and is now gone, with
+  //      the message text settling for one poll, OR
+  //  (b) last_assistant_message textContent is unchanged across 2
+  //      consecutive 500ms polls, is non-empty, and differs from the
+  //      pre-send baseline.
+  // Timeout -> {ok:false, error:'streaming_timeout'}.
+  async function waitForStreamDone(baselineRaw) {
+    const spec = settings.selectors[SITE] || {};
+    const timeout = settings.streamingTimeoutMs || 60000;
+    const deadline = Date.now() + timeout;
+    const baseNorm = norm(baselineRaw);
+    let lastNorm = null;
+    let stable = 0;
+    let stopSeen = false;
+
+    await sleep(STREAM_START_GRACE_MS);
+    while (Date.now() < deadline) {
+      await sleep(STREAM_POLL_MS);
+      const stops = spec.stop_generating
+        ? queryAllSafe(document, spec.stop_generating).filter(visibleEl)
+        : [];
+      if (stops.length) {
+        stopSeen = true;
+        stable = 0;
+        lastNorm = null;
+        continue;
+      }
+      const curNorm = norm(lastMessageRaw());
+      if (!curNorm || curNorm === baseNorm) {
+        // Old message still showing (or nothing yet) — not done.
+        stable = 0;
+        lastNorm = curNorm || null;
+        continue;
+      }
+      if (curNorm === lastNorm) stable += 1;
+      else { stable = 0; lastNorm = curNorm; }
+      if (stopSeen ? stable >= 1 : stable >= 2) return { ok: true };
+    }
+    return { ok: false, error: 'streaming_timeout' };
+  }
+
+  // ---------- selector self-test (read-only) ----------
+
+  function selfTest() {
+    const spec = settings.selectors[SITE] || {};
+    const rows = [];
+
+    const collect = (sel) => {
+      // Returns {els, anyInvalid}. Whole-selector query first (document
+      // order); on throw, per-part union sorted by document position.
+      try {
+        return { els: Array.from(document.querySelectorAll(sel)), anyInvalid: false };
+      } catch (e) {
+        const seen = new Set();
+        const els = [];
+        let anyInvalid = false;
+        for (const part of sel.split(',')) {
+          const p = part.trim();
+          if (!p) continue;
+          try {
+            for (const el of document.querySelectorAll(p)) {
+              if (!seen.has(el)) { seen.add(el); els.push(el); }
+            }
+          } catch (e2) { anyInvalid = true; }
+        }
+        els.sort((a, b) =>
+          a === b ? 0 :
+          (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
+        );
+        return { els, anyInvalid };
+      }
+    };
+
+    const testSel = (name, sel, useLast) => {
+      if (!sel) {
+        rows.push({ name, matches: 0, preview: null, error: 'no matches' });
+        return;
+      }
+      const { els, anyInvalid } = collect(sel);
+      const matches = els.length;
+      const pick = useLast ? els[els.length - 1] : els[0];
+      const preview = pick
+        ? (pick.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+        : null;
+      let error = null;
+      if (matches === 0) error = anyInvalid ? 'invalid selector' : 'no matches';
+      rows.push({ name, matches, preview, error });
+    };
+
+    testSel('input_box', spec.input_box, false);
+    testSel('send_button', spec.send_button, false);
+    testSel('last_assistant_message', spec.last_assistant_message, true);
+    testSel('stop_generating', spec.stop_generating, false);
+    (spec.noise_selectors || []).forEach((ns, i) =>
+      testSel(`noise_selectors[${i}]`, ns, false)
+    );
+    return { site: SITE, rows };
+  }
+
   // ---------- target discovery ----------
 
   async function refreshTargets() {
@@ -214,29 +337,54 @@
         ? settings.lastTarget
         : targets.length ? targets[0].site : '');
     if (wanted) selectEl.value = wanted;
-    updateButtonLabel();
+    updateControls();
   }
 
   function currentTarget() {
     return selectEl ? selectEl.value : '';
   }
 
-  function updateButtonLabel() {
+  function updateControls() {
     if (!btnEl) return;
     const t = currentTarget();
-    if (!t || !targets.length) {
+    const noTarget = !targets.length;
+    if (bounceActive) {
       btnEl.disabled = true;
       btnEl.textContent = 'Send ➜';
+      if (selectEl) selectEl.disabled = true;
+      if (bounceBtnEl) {
+        bounceBtnEl.disabled = false;
+        bounceBtnEl.textContent = 'Stop ■';
+      }
+      return;
+    }
+    if (selectEl) selectEl.disabled = false;
+    if (noTarget) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Send ➜';
+      if (bounceBtnEl) {
+        bounceBtnEl.disabled = true;
+        bounceBtnEl.textContent = 'Auto-bounce ▶';
+      }
     } else {
       btnEl.disabled = false;
       btnEl.textContent = `Send to ${LABEL[t] || t} ➜`;
+      if (bounceBtnEl) {
+        bounceBtnEl.disabled = false;
+        bounceBtnEl.textContent = 'Auto-bounce ▶';
+      }
     }
+  }
+
+  function setBounceActive(on) {
+    bounceActive = !!on;
+    updateControls();
   }
 
   // ---------- overlay ----------
 
   function setStatus(line, kind) {
-    if (!statusEl) return;
+    if (!statusEl || !overlayEl || !overlayEl.isConnected) return;
     statusEl.textContent = line;
     overlayEl.classList.remove('aicont-error', 'aicont-ok');
     if (kind === 'error') overlayEl.classList.add('aicont-error');
@@ -266,14 +414,20 @@
     selectEl = document.createElement('select');
     selectEl.className = 'aicont-target';
     selectEl.title = 'relay target';
-    selectEl.addEventListener('change', updateButtonLabel);
+    selectEl.addEventListener('change', updateControls);
 
     btnEl = document.createElement('button');
     btnEl.className = 'aicont-btn';
     btnEl.textContent = 'Send ➜';
 
+    bounceBtnEl = document.createElement('button');
+    bounceBtnEl.className = 'aicont-bounce-btn';
+    bounceBtnEl.textContent = 'Auto-bounce ▶';
+    bounceBtnEl.title = 'relay back and forth N rounds (set in popup)';
+
     mid.appendChild(selectEl);
     mid.appendChild(btnEl);
+    mid.appendChild(bounceBtnEl);
 
     statusEl = document.createElement('div');
     statusEl.className = 'aicont-status';
@@ -325,6 +479,10 @@
     hide.addEventListener('click', () => {
       overlayEl.remove();
       overlayEl = null;
+      btnEl = null;
+      bounceBtnEl = null;
+      selectEl = null;
+      statusEl = null;
       chrome.storage.local.get('aicont_overlay', (stored) => {
         const all = (stored && stored.aicont_overlay) || {};
         all[SITE] = false;
@@ -333,11 +491,19 @@
     });
 
     btnEl.addEventListener('click', onSendClick);
+    bounceBtnEl.addEventListener('click', onBounceClick);
   }
 
   function ensureOverlay() {
     if (!settings.overlay[SITE]) {
-      if (overlayEl) { overlayEl.remove(); overlayEl = null; }
+      if (overlayEl) {
+        overlayEl.remove();
+        overlayEl = null;
+        btnEl = null;
+        bounceBtnEl = null;
+        selectEl = null;
+        statusEl = null;
+      }
       return;
     }
     if (!overlayEl && document.documentElement) {
@@ -353,7 +519,7 @@
   // ---------- single-press flow ----------
 
   async function onSendClick() {
-    if (!btnEl || btnEl.disabled) return;
+    if (!btnEl || btnEl.disabled || bounceActive) return;
     const target = currentTarget();
     if (!target) {
       setStatus('no target tab open', 'error');
@@ -389,6 +555,70 @@
     }
   }
 
+  // ---------- auto-bounce ----------
+
+  async function onBounceClick() {
+    if (bounceActive) {
+      try { chrome.runtime.sendMessage({ type: 'aicont-bounce-stop' }); }
+      catch (e) { /* ignore */ }
+      return;
+    }
+    const target = currentTarget();
+    if (!target) {
+      setStatus('no target tab open', 'error');
+      return;
+    }
+    const text = extractMessage();
+    if (!text) {
+      setStatus('error: empty message', 'error');
+      return;
+    }
+    setStatus(`starting auto-bounce…`);
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'aicont-bounce',
+        site: SITE,
+        target: target,
+        text: text,
+      });
+      if (res && res.ok) {
+        chrome.storage.local.set({ last_target_site: target });
+      } else {
+        setStatus('error: ' + ((res && res.error) || 'unknown'), 'error');
+      }
+    } catch (e) {
+      setStatus('error: ' + (e && e.message ? e.message : String(e)), 'error');
+    }
+  }
+
+  // Escape aborts an in-flight bounce from this tab.
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && bounceActive) {
+      try { chrome.runtime.sendMessage({ type: 'aicont-bounce-stop' }); }
+      catch (err) { /* ignore */ }
+    }
+  });
+
+  // ---------- bounce leg (target side) ----------
+
+  async function handleBounceLeg(msg, sendResponse) {
+    const baseline = lastMessageRaw(); // pre-send message text
+    const res = await pasteAndSend(msg.text || '');
+    if (!res.ok) { sendResponse(res); return; }
+    const meta = msg.meta || {};
+    try {
+      chrome.runtime.sendMessage({
+        type: 'aicont-bounce-progress',
+        line: `Round ${meta.round}/${meta.rounds} — waiting for ${LABEL[SITE]} response…`,
+      });
+    } catch (e) { /* background may be gone */ }
+    const w = await waitForStreamDone(baseline);
+    if (!w.ok) { sendResponse(w); return; }
+    const out = extractMessage();
+    if (!out) { sendResponse({ ok: false, error: 'empty_message' }); return; }
+    sendResponse({ ok: true, text: out });
+  }
+
   // ---------- messages from background ----------
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -398,6 +628,27 @@
         .then(sendResponse)
         .catch((e) => sendResponse({ ok: false, error: String(e) }));
       return true; // async response
+    }
+    if (msg.type === 'aicont-bounce-leg') {
+      handleBounceLeg(msg, sendResponse)
+        .catch((e) => sendResponse({ ok: false, error: String(e) }));
+      return true;
+    }
+    if (msg.type === 'aicont-selftest') {
+      loadSettings()
+        .then(() => sendResponse(selfTest()))
+        .catch((e) => sendResponse({ site: SITE, rows: [], error: String(e) }));
+      return true;
+    }
+    if (msg.type === 'aicont-bounce-state') {
+      setBounceActive(msg.active);
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg.type === 'aicont-bounce-progress-relay') {
+      // unused placeholder (progress goes via runtime message)
+      sendResponse({ ok: true });
+      return false;
     }
     if (msg.type === 'aicont-status') {
       setStatus(msg.line || '', msg.kind);

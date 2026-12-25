@@ -41,6 +41,14 @@
     button.secondary { background: #444; }
     #status { margin-top: 10px; color: #86efac; min-height: 14px; }
     #status.err { color: #fca5a5; }
+    #selftest-results { margin: 6px 0 4px; font-family: Consolas, monospace; font-size: 11px; }
+    #selftest-results .row-line { padding: 2px 0; word-break: break-word; }
+    #selftest-results .ok { color: #86efac; }
+    #selftest-results .warn { color: #fbbf24; }
+    #selftest-results .bad { color: #fca5a5; }
+    #selftest-results .pv { color: #999; }
+    label { display: block; margin: 6px 0; }
+    input[type='number'] { background: #2d2d2d; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 3px 6px; }
   </style>
 </head>
 <body>
@@ -75,6 +83,27 @@
   <div class="row">
     <button class="secondary" data-reset="gemini">Reset Gemini defaults</button>
   </div>
+
+  <h2>Selector self-test</h2>
+  <div class="hint">
+    Tests the selectors for whichever supported site is in the
+    <b>currently active tab</b>. Read-only — never sends or pastes.
+    Fix red/amber rows in the JSON editors above, then re-test.
+  </div>
+  <div class="row">
+    <button id="test-selectors">Test selectors</button>
+  </div>
+  <div id="selftest-results"></div>
+
+  <h2>Auto-bounce</h2>
+  <div class="hint">
+    One press sends the last assistant message to the picked target,
+    waits for the reply, sends it back, and repeats — hands-off.
+    Each round is a there-and-back pair (2 sends per round).
+  </div>
+  <label>Rounds (1–10, default 3): <input type="number" id="ab-rounds" min="1" max="10" style="width:60px"></label>
+  <label>Delay after each response, ms: <input type="number" id="ab-delay" min="0" max="60000" style="width:80px"></label>
+  <label>Streaming timeout, ms: <input type="number" id="ab-timeout" min="5000" max="300000" style="width:90px"></label>
 
   <div class="row">
     <button id="save">Save</button>

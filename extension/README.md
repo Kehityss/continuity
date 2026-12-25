@@ -110,6 +110,78 @@ the extension does not have).
   Each relay is one send; back off if you see errors or empty
   responses.
 
+## Selector self-test (primary fix path)
+
+The popup's **Test selectors** button is the fastest way to fix a
+broken site — no manual DevTools work needed:
+
+1. Open the chat page for the site you want to test (Devin,
+   DeepSeek, or Gemini) and make it the **active tab**.
+2. Click the extension icon → **Test selectors**.
+3. Read the per-selector rows for that site:
+   - `✓` — exactly 1 match (green)
+   - `⚠` — more than 1 match (amber; usually fine for
+     `last_assistant_message`, suspicious for `input_box`/`send_button`)
+   - `✗` — 0 matches or invalid selector (red)
+   - `last_assistant_message` also shows a preview of the text that
+     would actually be sent — eyeball that it is the reply you expect.
+4. Fix red/amber rows in that site's JSON editor → **Save** →
+   **Test selectors** again. Repeat until the rows you rely on are
+   green.
+
+The test is strictly read-only: it never sends, never pastes, never
+mutates the page. It always tests the site of the *currently active*
+tab, so test each site separately.
+
+## Auto-bounce (hands-off relay rounds)
+
+The overlay's **Auto-bounce ▶** button runs N relay rounds between
+the current tab's site and the picked target — no further presses:
+
+- Each round is a **there-and-back pair**: your message goes to the
+  target, its reply is extracted after streaming completes and sent
+  back, and that reply is extracted for the next round. (So N rounds
+  = 2N sends — remember this for rate limits.)
+- While running, the button becomes **Stop ■** (either tab can stop
+  it; pressing **Esc** in either chat tab also aborts). Send and the
+  target picker are disabled until the loop ends or stops.
+- Status lines show the pair and phase:
+  `Round 2/3 — sending to DeepSeek…` →
+  `Round 2/3 — waiting for DeepSeek response…` →
+  `Round 2/3 — sending back to Devin…` → `Round 2/3 done ✓`.
+- On any round error (`input_box not found`, `send_button_disabled`,
+  `streaming_timeout`, `empty_message`, rate-limit empty replies)
+  the loop **stops** and the error shows on both tabs' overlays. It
+  never auto-retries — back off manually.
+- When all rounds finish, focus returns to the tab you started on.
+
+### Configuration (popup → Auto-bounce)
+
+| Setting | Default | Notes |
+|---|---|---|
+| Rounds | 3 | clamped to 1–10; higher values are clamped and noted |
+| Delay after each response | 1000 ms | settle pause between legs |
+| Streaming timeout | 60000 ms | per-response wait cap |
+
+Streaming completion is detected by whichever fires first: the
+`stop_generating` indicator disappearing after having been seen, or
+the last assistant message's text being unchanged across consecutive
+500 ms polls (and different from the pre-send message). Extraction
+after completion uses the same strict rules as single-press relay.
+
+### Gemini caveats for auto-bounce
+
+- Gemini streams in phases (sometimes reasoning → answer). The
+  "unchanged for 2 polls" rule can false-trigger between phases,
+  yielding a truncated reply — if you see that, raise the delay and/or
+  timeout in the popup.
+- Gemini's "Show drafts" picker: extraction uses the currently
+  selected draft's container. Auto-bounce with drafts enabled is
+  best-effort — disable drafts for reliable loops.
+- Gemini's free tier is aggressively rate-limited. N rounds = 2N
+  sends; on a 429 or "try again later" reply the loop stops with an
+  error — back off and retry later.
+
 ## Errors (shown on the overlay, never crash, never send)
 
 `source tab not open` · `target tab not open — open <Site> in another
@@ -135,12 +207,15 @@ via `storage.onChanged` — no rebuild, no reload required.
 
 ### Fixing a selector after a UI change
 
+Use **Test selectors** in the popup (see above) — it is the primary
+path. Manual fallback:
+
 1. On the chat page, DevTools (`F12`) → inspect the element you need
    (the message bubble, the input, the send button).
 2. Right-click → **Copy → Copy selector** (or craft a more stable
    one).
 3. Click the extension icon → paste into the matching field of that
-   site's JSON → **Save**.
+   site's JSON → **Save** → re-run the self-test.
 
 The overlay names the exact selector that failed
 (`input_box not found (…)`), so you always know which field to fix.

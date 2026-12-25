@@ -656,7 +656,10 @@ Devin, DeepSeek, and Gemini chat UIs, completely independent of the
 `aicont` Python core. One overlay button per chat tab reads the last
 assistant message and pastes it into a target site chosen from a
 dropdown, clicks send, and switches focus — one press per direction,
-no popup action. See
+no popup action. It also has an auto-bounce mode that runs N
+hands-off relay rounds between any pair of the three sites, plus a
+popup selector self-test for fixing broken selectors without DevTools.
+See
 `extension/README.md` for install and selector-maintenance notes; it
 is ToS-risky and selector-fragile by nature.
 

@@ -440,6 +440,57 @@ changes to `aicont/` Python code or the test suite.
 - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
   **155 tests, all pass, 0 skips**.
 
+## Browser-extension addendum (extension-v0.3.0)
+
+Third extension pass: selector self-test + auto-bounce. Still zero
+changes to `aicont/` code; this pass's commit touches only
+`extension/`, `README.md`, `VERIFICATION.md`. (The working tree
+contains unrelated uncommitted `aicont/`/`tests/` work — agent
+integration — left untouched and uncommitted.)
+
+- **Selector self-test**: popup "Test selectors" button queries the
+  active tab's content script (`aicont-selftest`), which tests
+  `input_box`, `send_button`, `last_assistant_message` (reports the
+  last-match preview), `stop_generating`, and every
+  `noise_selectors` entry. Rows render ✓ (1 match) / ⚠ (>1) / ✗
+  (0 or invalid). Strictly read-only. Works on all three sites —
+  whichever site the active tab is.
+- **Streaming-completion detection** (bounce-only): after paste+send,
+  done when the `stop_generating` indicator was seen then disappears
+  (with one settling poll), OR `last_assistant_message` text is
+  unchanged across 2 consecutive 500 ms polls, non-empty, and
+  different from the pre-send baseline; 60 s default timeout →
+  `streaming_timeout`. Completion reuses the strict extraction.
+- **Auto-bounce**: overlay gains `Auto-bounce ▶` beside the send
+  button; active state shows `Stop ■` on both tabs' overlays, disables
+  send + picker; Esc in either chat tab also aborts. Each round is a
+  there-and-back pair (2 sends/round — documented, since spec text
+  said "N rounds = N sends" but the flow/status spec describes
+  round-trips); N from `auto_bounce_rounds` (default 3, clamp 10),
+  `auto_bounce_delay_ms` (default 1000) between legs,
+  `streaming_timeout_ms` (default 60000) per response. Any round
+  error stops the loop and surfaces on both overlays; focus returns
+  to the origin tab at the end. MV3 service-worker keepalive via
+  `chrome.alarms` (new `alarms` permission) so long loops survive
+  idle timeout.
+- Popup gains Auto-bounce settings (rounds/delay/timeout) merged
+  into Save and Reset-all.
+- Gemini caveats documented: phased streaming may false-trigger the
+  stability rule (raise delay/timeout), drafts are best-effort,
+  free-tier rate limits mean N rounds = 2N sends with manual backoff.
+- Manual test path: open one tab each of Devin/DeepSeek/Gemini →
+  self-test each → fix selectors until green → single-press each
+  pair → auto-bounce 1 round per pair → 2 rounds. Gemini selectors
+  remain best-effort until self-test is green.
+- No automated extension tests (Chrome DOM); `node --check` clean on
+  all JS; manifest JSON valid.
+
+- `python -m unittest discover -s tests` → **156 tests, 154 pass,
+  2 skips, 0 failures** (tree NOT clean — unrelated uncommitted
+  `aicont/`/`tests/` work present; count includes it).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **156 tests, 155 pass, 1 skip, 0 failures**.
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama
