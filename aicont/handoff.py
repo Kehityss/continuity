@@ -22,7 +22,7 @@ def _prefix(store, task, target):
     idx = store.pending_step_index(task.id)
     if idx is None or idx != task.current_step:
         raise ValueError("no matching pending step")
-    instruction = store.get_steps(task.id)[idx]["prompt"]
+    instruction = store.handoff_step(task.id, idx)["prompt"]
     prompt = checkpoint_prompt(store, task, instruction).replace("\r\n", "\n").replace("\r", "\n")
     if vault.SECRET.search(prompt) or len(prompt) > 32000:
         raise ValueError("unsafe or oversized handoff")

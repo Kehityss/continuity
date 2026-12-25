@@ -3,4 +3,4 @@
 Stdlib-only. Remote inference requires a task explicitly marked public.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.11.0"

@@ -39,9 +39,7 @@ from typing import Callable, Optional
 
 from .providers import ProviderAdapter, ProviderError, ProviderRegistry
 from .local import model_slot
-from .validate import validate_output
 from .state import (
-    STEP_DONE,
     STEP_FAILED,
     STEP_SKIPPED,
     TASK_AWAITING,
@@ -181,10 +179,6 @@ class TaskRunner:
             if len(positions) == 3:
                 a,b,c = positions
                 providers[a], providers[b], providers[c] = providers[b], providers[c], providers[a]
-        if not providers:
-            self.store.set_failed(task_id, "no providers registered", fence)
-            return TASK_FAILED
-
         self.store.mark_running(task_id, fence)
         steps = {s["idx"]: s for s in self.store.get_steps(task_id)}
 
@@ -210,7 +204,7 @@ class TaskRunner:
             # validate_spec is re-checked here — immediately after its
             # checkpoint committed, and again on each loop iteration, so
             # injected or human-approved checkpoints cannot bypass it.
-            bad = self._first_invalid_step(task_id)
+            bad = self.store.first_invalid_step(task_id)
             if bad is not None:
                 vidx, reason, retries = bad
                 # Park mode still consumes validate_retries: once the cap
@@ -284,6 +278,11 @@ class TaskRunner:
                 self.store.mark_join_done(task_id, next_idx, fence)
                 continue
 
+            # Finalizing a checkpoint or a join requires no inference.
+            if not providers:
+                self.store.set_failed(task_id, "no providers registered", fence)
+                return TASK_FAILED
+
             prompt = checkpoint_prompt(self.store, task, step["prompt"])
             ok, last_err, retry_at = self._run_step_with_fallback(
                 task_id, next_idx, prompt, providers, fence, deadline
@@ -323,25 +322,6 @@ class TaskRunner:
         if sum(counts.values()) == counts.get(TASK_DONE, 0):
             return "done"
         return "waiting"
-
-    def _first_invalid_step(self, task_id: str):
-        """(idx, reason, validate_retries) of the first done step whose
-        checkpoint output fails its validate_spec, else None."""
-        outputs = {
-            c["step_idx"]: c["output"]
-            for c in self.store.get_checkpoints(task_id)
-        }
-        for s in self.store.get_steps(task_id):
-            spec = s.get("validate_spec") or ""
-            if not spec or s["status"] != STEP_DONE:
-                continue
-            out = outputs.get(s["idx"])
-            if out is None:
-                continue
-            reason = validate_output(spec, out)
-            if reason is not None:
-                return s["idx"], reason, int(s["validate_retries"])
-        return None
 
     def _complete(self, provider, prompt, fence, timeout):
         # Only the heartbeat uses this runner's connection while complete() blocks.
@@ -501,7 +481,7 @@ def _children_entries(store, task) -> Optional[list]:
     if not any(s.get("is_join") and s["idx"] < pending
                for s in store.get_steps(task.id)):
         return None
-    results = store.children_results(task.id)
+    results = store.children_results(task.id, public_only=task.route == "public")
     entries = []
     remaining = CONTEXT_BUDGET
     for r in reversed(results):  # newest child first: oldest truncates

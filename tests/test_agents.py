@@ -11,7 +11,7 @@ from aicont.agents import CodexLocal, DevinLocal, devin_catalog
 from aicont.engine import RunnerConfig, TaskRunner
 from aicont.providers import ProviderError, ProviderRegistry, SimulatedProvider
 from aicont.routing import directed, registry_for
-from aicont.state import LeaseLostError, StateStore
+from aicont.state import Fence, LeaseLostError, StateStore
 
 
 class Base(unittest.TestCase):
@@ -30,6 +30,70 @@ class Base(unittest.TestCase):
 
 
 class Handoffs(Base):
+    def test_export_after_interruption_must_respect_previous_gate(self):
+        for gate in ({"approval": True}, {"validate": "json"}):
+            with self.subTest(gate=gate):
+                tid = self.s.create_task("g", [{"prompt": "p", **gate}, "next"],
+                                         route="public").id
+                epoch = self.s.claim(tid, "worker", 30)
+                self.s.mark_step_done(tid, 0, "test", "unchecked", Fence(tid, "worker", epoch))
+                self.s.release_lease(tid, "worker", epoch)
+                with self.assertRaises(ValueError):
+                    handoff.export(self.s, tid, "codex")
+                self.assertIsNone(self.s.get_task(tid).lease_owner)
+                self.assertEqual(len(self.s.task_result(tid)), 1)
+        self.assertEqual(list((self.root / "Shared_Memory").iterdir()), [])
+
+    def test_manual_invalid_final_output_keeps_generation_open(self):
+        tid = self.s.create_task("g", [{"prompt": "p", "validate": "json"}],
+                                 route="public").id
+        note = handoff.export(self.s, tid, "devin")
+        prefix = note.read_text(encoding="utf-8")
+        note.write_text(prefix + "incomplete", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            handoff.resume(self.s, tid)
+        self.assertEqual(self.s.get_task(tid).status, "handoff")
+        self.assertEqual(self.s.task_result(tid), [])
+        note.write_text(prefix + "{}", encoding="utf-8")
+        self.assertEqual(handoff.resume(self.s, tid), "done")
+
+    def test_manual_final_approval_survives_restart(self):
+        tid = self.s.create_task("g", [{"prompt": "p", "approval": True}],
+                                 route="public").id
+        note = handoff.export(self.s, tid, "codex")
+        with note.open("a", encoding="utf-8") as f:
+            f.write("answer")
+        self.assertEqual(handoff.resume(self.s, tid), "awaiting_approval")
+        other = StateStore(self.db)
+        self.addCleanup(other.close)
+        self.assertEqual(other.due_tasks(), [])
+        self.assertEqual(other.approve(tid), 1)
+        self.assertEqual(TaskRunner(other, ProviderRegistry()).run_task(tid), "done")
+        self.assertEqual(len(other.task_result(tid)), 1)
+
+    def test_manual_cannot_replace_join(self):
+        tid = self.s.create_task("g", [{"join": True}], route="public").id
+        with self.assertRaises(ValueError):
+            handoff.export(self.s, tid, "devin")
+        self.assertEqual(self.s.task_result(tid), [])
+        self.assertIsNone(self.s.get_task(tid).lease_owner)
+
+    def test_public_join_only_sends_public_children(self):
+        parent = self.s.create_task("g", [{"join": True}, "combine"], route="public")
+        for route in ("local", "legacy", "simulate", "public"):
+            child = self.s.create_task("g", ["p"], route=route, parent_id=parent.id)
+            fence = Fence(child.id, "worker", self.s.claim(child.id, "worker", 30))
+            self.s.mark_step_done(child.id, 0, "test", route + "-result", fence)
+            self.s.set_done(child.id, fence)
+        epoch = self.s.claim(parent.id, "worker", 30)
+        self.s.mark_join_done(parent.id, 0, Fence(parent.id, "worker", epoch))
+        self.s.release_lease(parent.id, "worker", epoch)
+        note = handoff.export(self.s, parent.id, "devin").read_text(encoding="utf-8")
+        self.assertIn("public-result", note)
+        for route in ("local", "legacy", "simulate"):
+            self.assertNotIn(route + "-result", note)
+        self.assertEqual(len(self.s.children_results(parent.id)), 4)
+
     def test_chain_all_manual_targets_across_reopens(self):
         tid = self.s.create_task("public goal", list(handoff.TARGETS), route="public").id
         for i, target in enumerate(handoff.TARGETS):

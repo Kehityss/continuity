@@ -62,9 +62,12 @@ class TestRoles(unittest.TestCase):
             self.addCleanup(store.close)
             self.assertEqual(store.get_task(tid).role, "reviewer")
             # Invalid role -> p.error -> SystemExit.
-            with self.assertRaises(SystemExit):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as result:
                 cli.main(["submit", "--db", db, "--goal", "g",
                           "--step", "s", "--role", "Bad Role"])
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("ValueError", err.getvalue())
             store.close()
 
     def test_due_tasks_role_filter(self):

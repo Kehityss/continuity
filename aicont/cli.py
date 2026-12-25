@@ -240,6 +240,10 @@ def cmd_status(args) -> int:
     store = _store(args)
     if args.task_id:
         t = store.get_task(args.task_id)
+        if t is None:
+            store.close()
+            print(json.dumps({"error": "not found"}))
+            return 1
         counts = store.child_status_counts(t.id)
         detail = {
             "id": t.id, "goal": t.goal, "status": t.status, "route": t.route,
@@ -259,8 +263,8 @@ def cmd_status(args) -> int:
                 for s in store.get_steps(t.id)
             ],
             "next_retry_at": t.next_retry_at, "last_error": t.last_error,
-        } if t else {"error": "not found"}
-        if t is not None and getattr(args, "children", False):
+        }
+        if getattr(args, "children", False):
             detail["children_detail"] = [
                 {"child_id": c["child_id"], "role": c["role"],
                  "status": c["status"],

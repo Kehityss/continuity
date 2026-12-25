@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from .validate import canonical_spec
+from .validate import canonical_spec, validate_output
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -454,8 +454,12 @@ class StateStore:
         # Independent of the task lease. A late 429 still applies to other tasks.
         with self._conn:
             self._conn.execute(
-                "UPDATE provider_usage SET blocked_until=max(blocked_until,?),"
-                " quota_hits=quota_hits+? WHERE provider=?", (until, int(quota), provider)
+                "INSERT INTO provider_usage(provider, day, calls, blocked_until, quota_hits)"
+                " VALUES (?, ?, 0, ?, ?)"
+                " ON CONFLICT(provider) DO UPDATE SET"
+                " blocked_until = max(blocked_until, excluded.blocked_until),"
+                " quota_hits = quota_hits + excluded.quota_hits",
+                (provider, int(time.time() // 86400), until, int(quota)),
             )
 
     def note_contention(self, task_id: str) -> None:
@@ -748,7 +752,7 @@ class StateStore:
         ).fetchall()
         return {r["status"]: int(r["n"]) for r in rows}
 
-    def children_results(self, parent_id: str) -> list[dict[str, Any]]:
+    def children_results(self, parent_id: str, *, public_only: bool = False) -> list[dict[str, Any]]:
         """Ordered per-child summary for a parent's post-join context.
 
         One entry per child — including children that produced nothing
@@ -756,11 +760,13 @@ class StateStore:
         stable tiebreak. last_checkpoint is the child's highest-index
         checkpointed step; join steps never checkpoint by design, so
         this is always a provider step's output. Derived entirely from
-        existing tables; no new columns."""
+        existing tables; no new columns. Public prompts exclude all child
+        metadata and outputs unless the child was explicitly public."""
         rows = self._conn.execute(
             "SELECT * FROM tasks WHERE parent_id = ?"
+            " AND (? = 0 OR (route = 'public' AND context = ''))"
             " ORDER BY created_at, id",
-            (parent_id,),
+            (parent_id, int(public_only)),
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -845,31 +851,23 @@ class StateStore:
         frag, params = self._fence_sql(fence)
         with self._conn:
             cur = self._conn.execute(
-                "UPDATE tasks SET status = ?, last_error = ?, updated_at = ?"
+                "UPDATE tasks SET status = ?, last_error = ?, updated_at = ?,"
+                " lease_owner = NULL, lease_expires_at = NULL"
                 " WHERE id = ?" + frag,
                 (TASK_FAILED, error[:200], time.time(), task_id, *params),
             )
             self._check_fence(cur)
-            self._conn.execute(
-                "UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL"
-                " WHERE id = ?",
-                (task_id,),
-            )
 
     def set_done(self, task_id: str, fence: Optional[Fence] = None) -> None:
         frag, params = self._fence_sql(fence)
         with self._conn:
             cur = self._conn.execute(
-                "UPDATE tasks SET status = ?, last_error = NULL, next_retry_at = 0, updated_at = ? WHERE id = ?"
-                + frag,
+                "UPDATE tasks SET status = ?, last_error = NULL, next_retry_at = 0,"
+                " updated_at = ?, lease_owner = NULL, lease_expires_at = NULL"
+                " WHERE id = ?" + frag,
                 (TASK_DONE, time.time(), task_id, *params),
             )
             self._check_fence(cur)
-            self._conn.execute(
-                "UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL"
-                " WHERE id = ?",
-                (task_id,),
-            )
 
     def bump_attempt(self, task_id: str, fence: Optional[Fence] = None) -> int:
         frag, params = self._fence_sql(fence)
@@ -884,6 +882,39 @@ class StateStore:
                 "SELECT attempts FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
             return int(row["attempts"]) if row else 0
+
+    def first_invalid_step(self, task_id: str):
+        """(idx, reason, validate_retries) of the first done step whose
+        checkpoint output fails its validate_spec, else None."""
+        outputs = {
+            c["step_idx"]: c["output"]
+            for c in self.get_checkpoints(task_id)
+        }
+        for s in self.get_steps(task_id):
+            spec = s.get("validate_spec") or ""
+            if not spec or s["status"] != STEP_DONE:
+                continue
+            out = outputs.get(s["idx"])
+            if out is None:
+                continue
+            reason = validate_output(spec, out)
+            if reason is not None:
+                return s["idx"], reason, int(s["validate_retries"])
+        return None
+
+    def handoff_step(self, task_id: str, idx: int) -> dict[str, Any]:
+        """Only ordinary, dependency-ready steps can accept manual answers."""
+        steps = self.get_steps(task_id)
+        if self.pending_step_index(task_id) != idx or self.pending_approval(task_id) is not None:
+            raise ValueError("no eligible handoff step")
+        step = steps[idx]
+        deps = json.loads(step["depends_on"] or "[]")
+        if step["is_join"] or any(steps[d]["status"] != STEP_DONE for d in deps):
+            raise ValueError("runner must process join or dependencies first")
+        # A previous worker may have crashed immediately after checkpointing.
+        if self.first_invalid_step(task_id) is not None:
+            raise ValueError("runner must process prior validation first")
+        return step
 
     def park_handoff(self, fence: Fence, target: str, idx: int) -> None:
         """Release the short export lease into a durable, non-runnable pause."""
@@ -910,7 +941,9 @@ class StateStore:
             if output is None:
                 return
             idx = task.current_step
-            if self.pending_step_index(task.id) != idx or not output.strip():
+            step = self.handoff_step(task.id, idx)
+            spec = step["validate_spec"]
+            if not output.strip() or (spec and validate_output(spec, output) is not None):
                 raise ValueError("invalid checkpoint")
             provider = "manual:" + task.handoff_to
             self._check_fence(self._conn.execute(
@@ -921,6 +954,8 @@ class StateStore:
                 "INSERT INTO checkpoints(task_id,step_idx,provider,output,created_at)"
                 " VALUES(?,?,?,?,?)", (task.id, idx, provider, output, now))
             status = TASK_DONE if self.pending_step_index(task.id) is None else TASK_PENDING
+            if step["needs_approval"] and not step["approved"]:
+                status = TASK_AWAITING
             self._conn.execute(
                 "UPDATE tasks SET status=?, current_step=?, attempts=0, next_retry_at=0,"
                 " last_error=NULL WHERE id=?", (status, idx + 1, task.id))
