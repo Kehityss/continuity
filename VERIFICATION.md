@@ -285,6 +285,43 @@ Parent/child fan-out with join steps — the orchestrator primitive:
 - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
   **134 tests, all pass, 0 skips** (~8.3s).
 
+## Children-results addendum (v0.10.0)
+
+Cross-child data passing — the join now feeds child outputs back into
+the parent's prompt context:
+
+- `StateStore.children_results(parent_id)`: ordered per-child entries
+  `{child_id, role, status, last_checkpoint}` where last_checkpoint is
+  the child's highest-index checkpoint (`step_index`, `output`,
+  `provider`, `created_at`) or `None`. Children that produced nothing
+  are listed, not omitted. Derived from existing tables — no schema
+  changes.
+- `checkpoint_prompt` injects a `"children"` block into the reference
+  JSON for steps positioned after a passed join (done or skipped).
+  Pre-join steps and join-less tasks are unchanged; simulate/legacy
+  bare-instruction paths still apply when no block exists.
+- Budget: shares the existing 12,000-char reference budget; newest
+  children get priority, oldest outputs truncate first inside the
+  `output` string with `"truncated": true` — JSON always valid, every
+  child entry present. Prompt context only: not checkpointed, not
+  validated, not executed.
+- `status <id> --children` shows per-child id/role/status plus an
+  ~80-char last-checkpoint preview — the only view exposing raw child
+  output; plain `status` stays counts-only.
+- Caveat documented: a child failed after partial output still
+  surfaces its last checkpoint; no automatic filtering — map/reduce
+  shape, parent decides.
+- `tests/test_fanout.py` +8 tests (21 total in file): ordering +
+  last-checkpoint selection, failed-child `None` entry, post-join
+  injection present/absent, oldest-first truncation with valid JSON,
+  no-join unchanged, not-persisted/not-validated, CLI preview vs plain
+  status, restart survival.
+
+- `python -m unittest discover -s tests` → **142 tests, 141 pass,
+  1 opt-in Ollama skip, 0 failures** (~6.2s, run twice — stable).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **142 tests, all pass, 0 skips** (~8.0s).
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama

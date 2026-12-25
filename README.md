@@ -1,4 +1,4 @@
-# AI-Continuity v0.9.0
+# AI-Continuity v0.10.0
 
 A zero-extra-cost, stdlib-only task continuity layer: durable task/checkpoint
 state, atomic cross-process claims with bounded leases and owner fencing,
@@ -407,7 +407,34 @@ Semantics:
   provider attempts are exhausted: the step is `skipped` instead of
   failing the task.
 - `status <parent_id>` shows `children.total` + `by_status` counts and
-  per-step `join` flags; `status --parent ID` lists the children.
+  per-step `join` flags; `status --parent ID` lists the children;
+  `status <id> --children` adds a per-child preview (id, role, status,
+  first ~80 chars of the last checkpoint output — the only view that
+  shows raw child output).
+
+#### Children results (map/reduce)
+
+Fan-out is a **map/reduce** shape: children map, the join gathers, and
+steps *after* the join reduce over what the children produced. Once a
+join step has been passed (done or skipped), every later provider step
+gets a `"children"` block inside its prompt context JSON — one entry
+per child with `child_id`, `role`, `status`, and `last_checkpoint`
+(`step_index`, `output`, `provider`, `created_at`) or `null` when the
+child produced nothing. A child that **failed after partial output
+still surfaces its last checkpoint** — there is no automatic filtering;
+the parent step sees it and decides what to do with it.
+
+- Steps before the join, and tasks with no join step, get no children
+  block — behavior is unchanged.
+- The block shares the existing ~12,000-char reference budget with
+  checkpoint history. When over budget, **oldest children truncate
+  first** (newest keep priority, same rule as history); truncation
+  happens inside the `output` string with `"truncated": true` — the
+  JSON is always valid and every child entry is still present.
+- The injected block is **prompt context only**: never persisted as a
+  checkpoint, never validated, never executed (same rule as all
+  provider output).
+- No new columns — everything is derived from `tasks`/`checkpoints`.
 
 Fan-out scales with **workers, not children**: the v0.8.0 swarm ceiling
 still applies (4–8 active inference workers on a typical PC; 25
@@ -593,7 +620,8 @@ tests/test_contention.py Claim-race backoff, contention metrics
 tests/test_branching.py   Dependency gating, skipped steps, migration
 tests/test_defaults.py    Default DB path, env precedence, path warnings
 tests/test_swarm.py       Roles, profiles, role-filtered claiming
-tests/test_fanout.py      Parent/child fan-out, join steps, nesting
+tests/test_fanout.py      Parent/child fan-out, join steps, nesting,
+                          children-results context + truncation
 ```
 
 ## Remaining gaps
@@ -601,10 +629,11 @@ tests/test_fanout.py      Parent/child fan-out, join steps, nesting
 - Steps are sequential only — dependency gating (`depends_on` →
   `skipped`), role tagging, and parent/child fan-out with join steps
   are implemented, but there is still no true parallel execution
-  within a task and no conditions beyond dep/join status. No
-  condition/loop/retry-per-child policy, and no cross-child data
-  passing beyond the existing checkpoint references — a join step
-  produces no synthesized output of its own.
+  within a task and no conditions beyond dep/join status. Cross-child
+  data passing exists (post-join `children` prompt block), but there
+  is no condition/loop/retry-per-child policy and no structured
+  reduction — the parent step reads child outputs as untrusted
+  reference text and decides for itself.
 - Validators are declarative pattern checks, not semantic correctness —
   a spec can pass wrong output; `py_allow` constrains shape, not behavior.
 - No exactly-once side effects (see above) — no idempotency keys handed to

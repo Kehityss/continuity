@@ -238,7 +238,7 @@ def cmd_status(args) -> int:
     if args.task_id:
         t = store.get_task(args.task_id)
         counts = store.child_status_counts(t.id)
-        print(json.dumps({
+        detail = {
             "id": t.id, "goal": t.goal, "status": t.status, "route": t.route,
             "role": t.role, "parent_id": t.parent_id,
             "children": {"total": sum(counts.values()), "by_status": counts},
@@ -256,12 +256,22 @@ def cmd_status(args) -> int:
                 for s in store.get_steps(t.id)
             ],
             "next_retry_at": t.next_retry_at, "last_error": t.last_error,
-        } if t else {"error": "not found"}))
+        } if t else {"error": "not found"}
+        if t is not None and getattr(args, "children", False):
+            detail["children_detail"] = [
+                {"child_id": c["child_id"], "role": c["role"],
+                 "status": c["status"],
+                 "last_checkpoint_preview": (
+                     (c["last_checkpoint"]["output"] or "")[:80]
+                     if c["last_checkpoint"] else None)}
+                for c in store.children_results(t.id)
+            ]
+        print(json.dumps(detail))
     else:
-        if args.parent:
+        if getattr(args, "parent", None):
             tasks = store.children(args.parent)
         else:
-            tasks = store.list_tasks(role=args.role)
+            tasks = store.list_tasks(role=getattr(args, "role", None))
         print(json.dumps({"tasks": [
             {"id": t.id, "status": t.status, "step": t.current_step,
              "attempts": t.attempts, "goal": t.goal[:60], "route": t.route,
@@ -474,6 +484,9 @@ def main(argv=None) -> int:
                     help="list only tasks for this role plus unroled tasks")
     sp.add_argument("--parent", default=None, metavar="TASK_ID",
                     help="list the child tasks of TASK_ID")
+    sp.add_argument("--children", action="store_true",
+                    help="with a task id: per-child last-checkpoint preview "
+                         "(explicit view; raw output only shown here)")
     sp.set_defaults(fn=cmd_status)
 
     sp = sub.add_parser("result"); add_db(sp)

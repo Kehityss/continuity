@@ -544,6 +544,42 @@ class StateStore:
         ).fetchall()
         return {r["status"]: int(r["n"]) for r in rows}
 
+    def children_results(self, parent_id: str) -> list[dict[str, Any]]:
+        """Ordered per-child summary for a parent's post-join context.
+
+        One entry per child — including children that produced nothing
+        (last_checkpoint=None) — ordered by creation time with id as a
+        stable tiebreak. last_checkpoint is the child's highest-index
+        checkpointed step; join steps never checkpoint by design, so
+        this is always a provider step's output. Derived entirely from
+        existing tables; no new columns."""
+        rows = self._conn.execute(
+            "SELECT * FROM tasks WHERE parent_id = ?"
+            " ORDER BY created_at, id",
+            (parent_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            child = self._row_to_task(r)
+            cp = self._conn.execute(
+                "SELECT step_idx, output, provider, created_at"
+                " FROM checkpoints WHERE task_id = ?"
+                " ORDER BY step_idx DESC LIMIT 1",
+                (child.id,),
+            ).fetchone()
+            out.append({
+                "child_id": child.id,
+                "role": child.role,
+                "status": child.status,
+                "last_checkpoint": (
+                    {"step_index": cp["step_idx"], "output": cp["output"],
+                     "provider": cp["provider"],
+                     "created_at": cp["created_at"]}
+                    if cp else None
+                ),
+            })
+        return out
+
     def due_tasks(self, now: Optional[float] = None,
                   role: Optional[str] = None) -> list[Task]:
         """Skip all active leases so they cannot starve the next due batch.
