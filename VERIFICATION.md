@@ -1,0 +1,287 @@
+# AI-Continuity verification on 2026-12-25
+
+Python 3.11.9 on Windows. Baseline before changes ran 31 tests with 30
+passes and one opt-in Ollama skip. The original test file is unchanged.
+No Marrow files, provider configuration files or installed models were changed.
+
+## Re-verification addendum (same day, later pass)
+
+- `test_actual_process_exit_after_checkpoint` failed with
+  `OSError: [WinError 87]` because `StoreCase.setUp` clears `os.environ`
+  for the whole test and Windows `CreateProcess` requires `SystemRoot`.
+  The test now passes an explicit minimal child environment
+  (`_CHILD_ENV`, captured at import time before patching). No production
+  code changed.
+- Re-run results after the fix:
+  - `python -m unittest discover -s tests` → **63 tests, 62 pass,
+    1 opt-in Ollama skip, 0 failures** (~5.1s).
+  - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+    **63 tests, all pass, 0 skips** (~8.7s).
+- CLI smoke on the `local` route: submit → `run --once` → `result`
+  completed via real `ollama:qwen2.5-coder:1.5b` (checkpoint provider
+  field confirms the real adapter, not a simulator). Temp db removed.
+- Still open (external, not code): live Antigravity handoff (per-run
+  credit control unavailable), Devin model run (`login_required`),
+  OmniRoute/FreeLLMAPI routing policy verification.
+
+## Approval-gates addendum (v0.4.0)
+
+Per-step human approval gates added (`needs_approval` step flag,
+`awaiting_approval` task status, `approve`/`reject` store methods and CLI
+commands, `--approval IDX` on submit). The gate is evaluated at the top of
+every drive-loop iteration, so checkpoints injected by handoffs or foreign
+writers cannot bypass it. `approve` only clears completed gated steps —
+a not-yet-run step cannot be pre-approved (caught by
+`test_multiple_gates_each_require_approval` during development).
+`reject` deletes the step's checkpoint and resets it to pending.
+Awaiting tasks hold no lease and are not claimable.
+
+- `python -m unittest discover -s tests` → **70 tests, 69 pass,
+  1 opt-in Ollama skip, 0 failures** (~5.1s).
+- CLI smoke: `submit --approval 0` → `run --once` → status
+  `awaiting_approval` → `approve` → `run --once` → `done` with 2
+  checkpoints. Temp db removed.
+- Opt-in Ollama suite re-run after cleanup: `AICONT_ENABLE_OLLAMA=1
+  python -m unittest discover -s tests` → **70 tests, all pass, 0 skips**
+  (~6.5s) with `qwen2.5-coder:1.5b` present.
+- Follow-up cleanup: removed dead unfenced `advance_step()` (no callers);
+  `status` output now includes `pending_approval` step index.
+
+## Output-validation addendum (v0.5.0)
+
+Declarative per-step output validation added (`aicont/validate.py`,
+`validate_spec`/`validate_retries` step columns via the same idempotent
+ALTER migration, `--validate IDX=SPEC` on submit,
+`--on-validate-fail retry|park` on run). Clauses: `nonempty`, `maxlen=N`,
+`contains=TEXT`, `regex=PATTERN`, `json`, `json_keys=k1|k2`, `py_ast`,
+`py_allow=name1|name2` (top-level defs allowlist + fixed stdlib import
+allowlist, reusing the demo's AST-check idea). Specs are re-evaluated at
+the top of every drive-loop iteration after the approval gate, so
+injected and human-approved checkpoints cannot bypass them. Failure
+defaults to discard+retry within `max_step_attempts`; `park` keeps the
+output, converts the step into an approval gate and awaits review.
+Errors persist `clause: reason` only — no raw output echo.
+
+- `python -m unittest discover -s tests` → **82 tests, 81 pass,
+  1 opt-in Ollama skip, 0 failures** (~4.9s).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **82 tests, all pass, 0 skips** (~6.9s).
+- CLI smoke: `submit --validate '0=json_keys=answer,nonempty'` →
+  `run --once --on-validate-fail park` → `awaiting_approval` with the
+  rejected output retained → `reject` → re-run → re-parked at the gate.
+  Temp dbs removed.
+
+## Validation hardening addendum (v0.5.1)
+
+Docs + visibility pass, no new features:
+
+- Retry budgets clarified and separated: `validate_retries` (persisted
+  per step) now has its own cap `max_validate_retries` (RunnerConfig
+  default 3, `--max-validate-retries` on `run`). Both `retry` and `park`
+  modes consume it — park mode previously never counted, so repeated
+  approve/re-validate cycles could park forever. On cap exhaustion the
+  step fails in either mode. `attempts`/`max_step_attempts` still bound
+  provider-call failures; the two budgets are independent. Neither cap
+  is persisted (runtime policy, same as other RunnerConfig limits).
+- `validate_error` step column (idempotent migration) persists
+  `clause: reason` only; `status <id>` now lists per-step
+  `validate_spec`/`validate_retries`/`validate_error` for spec'd steps.
+- README gained a "Validator spec grammar" subsection pinning the
+  comma-folding rule (comma continues the value unless the next segment
+  begins a recognised clause head — `contains=foo,maxlen=10` is two
+  clauses; no escape syntax), top-level-only `json_keys`, fail-closed
+  unknown clauses, and the explicit "approval is not an override /
+  no accept-invalid path" policy in both gate and validation sections.
+- `py_allow` caveat made unmissable: static AST check, not a sandbox;
+  safety comes from outputs never being executed.
+- Remaining gaps notes `_first_invalid_step` is O(done steps ×
+  iterations), cacheable later by (output hash, spec hash).
+
+- `python -m unittest discover -s tests` → **86 tests, 85 pass,
+  1 opt-in Ollama skip, 0 failures** (~4.9s).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **86 tests, all pass, 0 skips**.
+- New tests: cap fires in retry mode (2 calls, `failed`), cap fires in
+  park mode (park → approve → `failed`, checkpoint discarded), status
+  fields present with no raw output, ambiguous-comma cases match the
+  documented rule.
+
+## Contention backoff/metrics addendum (v0.6.0)
+
+Closed the last documented runner gap — silent CONTENDED:
+
+- `run_task` now sleeps a bounded jittered interval on a lost claim
+  (`RunnerConfig.contend_min_secs`/`contend_max_secs`, defaults
+  0.05–0.25s, injectable `sleep` and `rng`) before returning
+  `CONTENDED`, so a contended runner cannot spin hot.
+- New persisted `tasks.contended_count` column (idempotent migration);
+  incremented atomically per CONTENDED result — a metric, not fenced
+  state. `contention_stats()` gives database-wide totals.
+- New `metrics` CLI subcommand reports `contention_count`,
+  `tasks_contended`, and the configured backoff bounds.
+- README prose fixes: exact cap arithmetic (park on N-1 validation
+  failures, fail on Nth), persisted-retries vs runtime-cap restart
+  interaction, and the unrepresentable-string cases for `contains=`/
+  `regex=` values (comma + clause head, no escape syntax).
+
+- `python -m unittest discover -s tests` → **91 tests, 90 pass,
+  1 opt-in Ollama skip, 0 failures** (~5.2s).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **91 tests, all pass, 0 skips** (~7.0s).
+- New `tests/test_contention.py` (5 tests): exactly-one-winner +
+  bounded injected sleep, per-CONTENDED counter, no-spin bound,
+  metrics output, uncontended path unchanged.
+
+## Dependency-gating addendum (v0.7.0)
+
+Conditional steps implemented with sequential execution preserved:
+
+- `depends_on` step column (JSON array, additive migration; NULL =
+  prior behavior). Deps must be lower indices — forward/self/negative
+  rejected at submit. CLI `--depends-on IDX=DEPS`.
+- New step status `skipped`: dep all-done → run; any dep
+  failed/skipped → fenced `mark_step_skipped`, no provider call, no
+  checkpoint. Transitive skips work. `skipped` is terminal per-step,
+  not per-task — the task reaches `done` when all non-skipped steps
+  are done (policy confirmed and documented).
+- `pending_step_index` now requires `status='pending'` so terminal
+  step states can't be rescheduled. `approve` only unparks when it
+  actually approved a gate — approve/reject on skipped steps refused
+  (CLI exits nonzero). `status <id>` exposes per-step status/skipped/
+  depends_on.
+- Note: a step `failed` status currently only arises from terminal
+  task failure or foreign writes — the dep-on-failed skip rule is
+  exercised via injected state in tests and is forward-looking.
+
+- `python -m unittest discover -s tests` → **100 tests, 99 pass,
+  1 opt-in Ollama skip, 0 failures** (~5.8s).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **100 tests, all pass, 0 skips** (~7.5s).
+- New `tests/test_branching.py` (9 tests) covering every required case.
+- CLI smoke: `submit --depends-on '1=0'` → `run --once` → `done`;
+  `status <id>` shows per-step depends_on arrays.
+
+## Agent integration update
+
+The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama
+enabled. The default suite passed 62 with one opt-in skip. The 53-test
+results below describe the previous implementation.
+
+- Devin Desktop includes Devin CLI 3000.18.13. The installed binary exposes
+  model discovery, noninteractive print, exact model selection, ACP and
+  session resume. The [official CLI reference](https://docs.devin.ai/cli/reference/commands)
+  documents model listing and print mode. The account catalog returned
+  `login_required`. No Devin model was run. Catalog price checks and the
+  quota path were tested with fixtures. The actual account JSON fields and
+  prices remain unverified.
+- [Devin model pricing](https://docs.devin.ai/desktop/models) lists SWE-2
+  Flash as free in Desktop and CLI on Pro, Max and Teams. Free and trial
+  plans meter Flash at $0.10 input and $0.50 output per million tokens,
+  with $0.01 cache reads and $0.125 cache writes per million. Free users
+  can select Medium. The general SWE-1.6 listing provides no verified
+  free entitlement or request count specifically for Slow.
+  [Quota documentation](https://docs.devin.ai/desktop/accounts/quota)
+  describes daily and weekly allowances and the usage meter. A model
+  marked free for the current plan does not consume this allowance.
+  Avoid [Smart mode](https://docs.devin.ai/desktop/devin-local/modes)
+  because its automatic reviews consume usage separately.
+- Codex CLI 0.180.0 is installed. The live run used its
+  [local OSS mode](https://developers.openai.com/codex/cli/reference/)
+  with Ollama and qwen3.5:4b. A fresh process loaded the checkpoint and
+  direct qwen2.5-coder:1.5b used the exact saved helper name in
+  `sum_scaled(a, b)`. Both syntax trees matched the expected functions.
+  Four arithmetic checks passed. Both runs were local. Codex cloud models
+  and automatic credit use were excluded.
+- The installed Antigravity build still lacks the required per-run
+  credit control. No live Antigravity handoff was claimed.
+- The persistent example queue is
+  `%LOCALAPPDATA%\AI-Continuity\devin-handoff.db`. Its synthetic task
+  `825e96f01a7847da` paused after a real Ollama checkpoint. The Obsidian
+  note is `Shared_Memory/AI Continuity - Handoff 825e96f01a7847da 2.md`.
+  A separate polling pass skipped the task. The answer is intentionally
+  blank pending review. The round-trip tests used temporary vaults.
+
+## Earlier regression results
+
+| Final check | Passed | Skipped | Seconds |
+|---|---:|---:|---:|
+| Default suite | 52 | 1 live Ollama | 6.045 |
+| Suite with local Ollama enabled | 53 | 0 | 6.358 |
+| Separate repeat of routing and recovery tests | 22 | 0 | 4.385 |
+
+Coverage includes a real child process exiting without lease cleanup,
+concurrent reservations for the last available slot, simulated HTTP 429
+and cooldown recovery, snapshot isolation and a slow call during a competing
+claim. A half-second heartbeat test failed once under load. Renewal now
+accounts for SQLite write time. The final test runs a 2.4-second call
+under a two-second lease. Subsecond scheduling remains unreliable.
+
+## Provider audit
+
+| Integration | Observed locally | Routing decision |
+|---|---|---|
+| Antigravity | Desktop running. The separate `agy models` command required sign-in. Installed CLI help did not advertise `--settings`. | First priority for confirmed included-plan public sessions on supported versions. Live inference unavailable. No automatic sign-in or account rotation. |
+| OpenRouter | OpenCode had an API credential. The free-only route returned working code in two synthetic runs. | Explicit public tasks only. Use `AICONT_USE_OPENCODE_KEY=1` to select the existing credential when the environment lacks a dedicated key. |
+| Ollama | Loopback port 11434. Five local GGUF models. Both Qwen 2.5 Coder sizes passed live coding checks. | Direct access to installed 1.5B and 7B models. Other installed tags were `sharp-coder:latest`, `fast-coder:latest` and `qwen3.5:4b`. |
+| OmniRoute | No listener on 20128. Original profile showed stored errors for Moonshot and NVIDIA. Separate skydive-free profile had local Ollama, remote Bansos and Gemini connections. Both profiles had zero gateway keys and zero combos. | Read-only audit. A local gateway address alone cannot establish local-only inference. No startup, key changes or automatic routing. |
+| FreeLLMAPI | Listening on loopback port 31415. Catalog returned HTTP 401 without authentication. | Skipped. Existing vault notes describe a mixed default chain. The live routing policy was unavailable for verification. |
+| Other configurations | OpenCode also had NVIDIA and GitHub Copilot entries. UFO had key slots for Gemini, NVIDIA, OpenRouter, Groq, Mistral, SambaNova, Hyperbolic, Cloudflare, Hugging Face and OpenAI. | Configuration presence alone gives no proof of free entitlement. No calls through those profiles. |
+
+The audit checked names and status without printing secrets. Remote activity
+for the demo used only public, synthetic arithmetic. The cost controls use
+[OpenRouter's free router](https://openrouter.ai/docs/guides/routing/routers/free-router)
+with [zero price ceilings](https://openrouter.ai/docs/guides/routing/provider-selection).
+No billing statement was inspected. Antigravity's
+[credit setting](https://antigravity.google/docs/settings/?tab=cli)
+must be enforceable before use.
+
+## Coding handoff
+
+The packaged public demo recorded the following transitions in a temporary
+SQLite database. The first process stopped after committing step one. The
+second reopened the same file and found that the first provider had reached
+the demo's one-attempt limit. This was an application cap. No vendor quota
+was intentionally exhausted.
+
+| Process | Result | Provider | Calls |
+|---|---|---|---:|
+| 19164 | waiting | openrouter/free | 1 |
+| 7424 | done | ollama:qwen2.5-coder:1.5b | 1 |
+
+The second instruction omitted the helper name. The provider recovered it
+from the checkpoint. The verifier accepted only exact expected syntax trees,
+discarding an identical duplicate definition when present.
+
+```python
+def scale_17(x):
+    return x * 17
+
+def pair_total(a, b):
+    return scale_17(a) + scale_17(b)
+```
+
+The four results were 0, 85, 34 and −170 for input pairs (0, 0), (2, 3),
+(−5, 7) and (100, −110). A separate local-only run used processes 20484 and
+24532 with the 1.5B and 7B models and passed the same checks. A first
+six-second demo lease run had failed to finish. The final demo uses 45
+seconds and the normal runner uses 60. Short leases can lapse under CPU
+or disk pressure. The runner discards late results and permits a new claim.
+
+## Shared context
+
+The registered Obsidian vault was `Vikas - Main Brain`. The dedicated
+project-context note was initialized in `Shared_Memory`. An actual local
+Ollama task identified SQLite from the snapshot, and the generated status
+note contained only the task ID, state and checkpoint count. The test used
+a temporary database. Publishing against a different database refreshes
+the status for that database. Existing planning and handoff notes were
+left intact.
+
+## Operational boundaries
+
+Keep one queue database per shared quota domain. Counters do not measure
+usage by other tools or reflect live account balances. Foreground workers
+need restarting after machine reboot. Checkpoints provide at-least-once
+execution and cannot make external actions exactly once. The demo's fixed
+code verifier is specific to this example. General repository edits still
+require independent tests and review. No unattended service was installed.

@@ -1,0 +1,355 @@
+"""Minimal CLI for AI-Continuity.
+
+Usage:
+  python -m aicont.cli submit --db PATH --goal "..." --step "..." [--step ...]
+  python -m aicont.cli run    --db PATH [--once]
+  python -m aicont.cli status --db PATH [TASK_ID]
+  python -m aicont.cli result --db PATH TASK_ID
+
+State lives in a SQLite file (default ./aicont.db). Real tasks persist their
+route. Public routing requires explicit consent at submission.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+from .engine import RunnerConfig, TaskRunner
+from . import handoff, vault
+from .agents import devin_catalog
+from .providers import InstalledOllama, ProviderRegistry
+from .routing import directed, registry_for, antigravity_status
+from .state import LeaseLostError, StateStore
+
+DEFAULT_DB = "aicont.db"
+
+
+def _store(args) -> StateStore:
+    return StateStore(args.db)
+
+
+def cmd_submit(args) -> int:
+    route = args.route or ("local" if args.vault or os.getenv("AICONT_ENABLE_OLLAMA") == "1"
+                           else "simulate")
+    if args.vault and route != "local":
+        raise ValueError("vault requires local routing")
+    if any(vault.SECRET.search(text) for text in [args.goal, *args.step]):
+        print("Rejected a possible credential. Tasks are stored in plaintext.", file=sys.stderr)
+        return 2
+    context = vault.read_context() if args.vault else ""
+    gated = set(args.approval or [])
+    validations = {}
+    for item in args.validate or []:
+        idx_s, sep, spec = item.partition("=")
+        if not sep or not idx_s.strip().isdigit():
+            raise ValueError("--validate expects IDX=SPEC (0-based step index)")
+        idx = int(idx_s)
+        if idx >= len(args.step):
+            raise ValueError(f"--validate index {idx} out of range")
+        validations[idx] = spec
+    dependencies = {}
+    for item in args.depends_on or []:
+        idx_s, sep, dep_s = item.partition("=")
+        if not sep or not idx_s.strip().isdigit():
+            raise ValueError("--depends-on expects IDX=DEP,DEP,...")
+        idx = int(idx_s)
+        if idx >= len(args.step):
+            raise ValueError(f"--depends-on index {idx} out of range")
+        try:
+            dependencies[idx] = [int(d) for d in dep_s.split(",") if d.strip()]
+        except ValueError:
+            raise ValueError("--depends-on deps must be integer indices") from None
+    steps = []
+    for i, s in enumerate(args.step):
+        step = {"prompt": s, "approval": i in gated}
+        if i in validations:
+            step["validate"] = validations[i]
+        if i in dependencies:
+            step["depends_on"] = dependencies[i]
+        steps.append(step)
+    store = _store(args)
+    task_id = store.create_task(args.goal, steps, route=route, context=context,
+                                complexity=args.complexity).id
+    print(json.dumps({"task_id": task_id, "steps": len(args.step)}))
+    store.close()
+    return 0
+
+
+def cmd_run(args) -> int:
+    if args.via and not args.task_id:
+        print("--via requires --task-id", file=sys.stderr)
+        return 2
+    store = _store(args)
+    if args.task_id:
+        try:
+            task = store.get_task(args.task_id)
+            if task is None:
+                raise ValueError("missing task")
+            if args.via:
+                try:
+                    reg = directed(task.route, args.via)
+                except ValueError:
+                    print(json.dumps({"error": "runtime unavailable or disallowed for this route",
+                                      "via": args.via, "route": task.route}))
+                    return 2
+            else:
+                reg = registry_for(task.route)
+            config = RunnerConfig(stop_after_step=bool(args.via or args.one_step),
+                                  step_timeout=240, provider_attempts=1,
+                                  on_validate_fail=args.on_validate_fail,
+                                  max_validate_retries=(
+                                      args.max_validate_retries
+                                      if args.max_validate_retries is not None else 3))
+            status = TaskRunner(store, reg, config).run_task(task.id, due_only=True)
+            if args.publish:
+                vault.publish(store)
+            current = store.get_task(task.id)
+            print(json.dumps({"task_id": task.id, "status": status,
+                              "current_step": current.current_step, "handoff_to": current.handoff_to}))
+            return 0 if status == "done" or current.current_step > task.current_step else 1
+        finally:
+            store.close()
+    config = RunnerConfig(stop_after_step=args.one_step, step_timeout=120,
+                          on_validate_fail=args.on_validate_fail,
+                          max_validate_retries=(
+                              args.max_validate_retries
+                              if args.max_validate_retries is not None else 3))
+    runner = TaskRunner(store, ProviderRegistry(), config, registry_for=registry_for)
+    if args.once or args.one_step:
+        ran = runner.run_due()
+        if args.publish:
+            vault.publish(store)
+        print(json.dumps({"ran": ran}))
+    else:
+        # Bounded foreground loop; Ctrl+C to stop. Not a service.
+        try:
+            while True:
+                ran = runner.run_due()
+                if ran and args.publish:
+                    vault.publish(store)
+                if not ran:
+                    time.sleep(args.poll)
+        except KeyboardInterrupt:
+            pass
+    store.close()
+    return 0
+
+
+def cmd_status(args) -> int:
+    store = _store(args)
+    if args.task_id:
+        t = store.get_task(args.task_id)
+        print(json.dumps({
+            "id": t.id, "goal": t.goal, "status": t.status, "route": t.route,
+            "current_step": t.current_step, "attempts": t.attempts, "handoff_to": t.handoff_to,
+            "pending_approval": store.pending_approval(t.id),
+            "steps": [
+                {"idx": s["idx"], "status": s["status"],
+                 "skipped": s["status"] == "skipped",
+                 "depends_on": (json.loads(s["depends_on"])
+                                if s.get("depends_on") else []),
+                 "validate_spec": s["validate_spec"][:160],
+                 "validate_retries": s["validate_retries"],
+                 "validate_error": s["validate_error"]}
+                for s in store.get_steps(t.id)
+            ],
+            "next_retry_at": t.next_retry_at, "last_error": t.last_error,
+        } if t else {"error": "not found"}))
+    else:
+        tasks = [
+            {"id": t.id, "status": t.status, "step": t.current_step,
+             "attempts": t.attempts, "goal": t.goal[:60], "route": t.route}
+            for t in store.list_tasks()
+        ]
+        print(json.dumps({"tasks": tasks}, indent=2))
+    store.close()
+    return 0
+
+
+def cmd_result(args) -> int:
+    store = _store(args)
+    t = store.get_task(args.task_id)
+    if t is None:
+        print(json.dumps({"error": "not found"}))
+        store.close()
+        return 1
+    print(json.dumps({
+        "task": {"id": t.id, "status": t.status, "goal": t.goal},
+        "checkpoints": store.task_result(t.id),
+    }, indent=2))
+    store.close()
+    return 0
+
+
+def cmd_metrics(args) -> int:
+    store = _store(args)
+    try:
+        stats = store.contention_stats()
+        print(json.dumps({
+            **stats,
+            "contend_backoff_secs": [0.05, 0.25],
+            "note": "contended_count is persisted per task in SQLite; "
+                    "backoff bounds are per-runner RunnerConfig "
+                    "(defaults shown)",
+        }, indent=2))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_usage(args):
+    store = _store(args)
+    print(json.dumps(store.usage(), indent=2))
+    store.close()
+    return 0
+
+
+def cmd_providers(args):
+    rows = []
+    for provider in registry_for(args.route).providers:
+        row = {"provider": provider.name, "daily_cap": getattr(provider, "daily_limit", None)}
+        if isinstance(provider, InstalledOllama):
+            try:
+                row["installed"] = provider.installed()
+            except Exception:
+                row["installed"] = False
+        rows.append(row)
+    report = {"configured_order": rows}
+    if args.check_antigravity:
+        report["antigravity"] = antigravity_status()
+    if args.check_devin:
+        status, entries = devin_catalog()
+        report["devin"] = {"status": status, "listed": [name for name, _ in entries],
+                           "verified_free_uids": [uid for _, uid in entries if uid]}
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def cmd_review(args) -> int:
+    store = _store(args)
+    try:
+        if args.cmd == "approve":
+            n = store.approve(args.task_id, args.step)
+            out = {"task_id": args.task_id, "approved": n,
+                   "status": store.get_task(args.task_id).status}
+        else:
+            ok = store.reject(args.task_id, args.step)
+            out = {"task_id": args.task_id, "rejected": ok,
+                   "status": store.get_task(args.task_id).status}
+        print(json.dumps(out))
+        # Nonzero exit when the review changed nothing (e.g. approve/reject
+        # aimed at a skipped step, which is refused).
+        changed = n if args.cmd == "approve" else ok
+        return 0 if changed else 1
+    finally:
+        store.close()
+
+
+def cmd_handoff(args):
+    store = _store(args)
+    try:
+        if args.cmd == "handoff":
+            note = handoff.export(store, args.task_id, args.to)
+            print(json.dumps({"note": str(note), "status": "handoff"}))
+        else:
+            status = handoff.resume(store, args.task_id, cancel=args.cancel)
+            print(json.dumps({"task_id": args.task_id, "status": status}))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_vault_init(args):
+    print(json.dumps({"created": vault.initialize(), "note": vault.CONTEXT}))
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="aicont")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_db(sp):
+        sp.add_argument("--db", default=DEFAULT_DB)
+
+    sp = sub.add_parser("submit"); add_db(sp)
+    sp.add_argument("--route", choices=["simulate", "local", "public"],
+                    help="public permits remote processing of goal, steps and checkpoints")
+    sp.add_argument("--vault", action="store_true", help="snapshot local-only project context")
+    sp.add_argument("--goal", required=True)
+    sp.add_argument("--complexity", choices=("simple","complex"), default="simple")
+    sp.add_argument("--step", action="append", required=True,
+                    help="one prompt per step; repeat for multi-step tasks")
+    sp.add_argument("--approval", action="append", type=int, default=[],
+                    metavar="IDX", help="0-based step index that pauses for human approval")
+    sp.add_argument("--validate", action="append", default=[], metavar="IDX=SPEC",
+                    help="output validator for a 0-based step; SPEC is a comma-separated "
+                         "clause list: nonempty, maxlen=N, contains=TEXT, regex=PAT, "
+                         "json, json_keys=k1|k2, py_ast, py_allow=f1|f2")
+    sp.add_argument("--depends-on", action="append", default=[],
+                    metavar="IDX=DEPS", help="step IDX depends on earlier steps "
+                    "DEPS (comma-separated 0-based indices); skipped if any dep fails")
+    sp.set_defaults(fn=cmd_submit)
+
+    sp = sub.add_parser("run"); add_db(sp)
+    sp.add_argument("--once", action="store_true")
+    sp.add_argument("--task-id", help="process only this task once")
+    sp.add_argument("--via", choices=("ollama","codex","opencode","devin","antigravity","llama.cpp",
+                                      "lmstudio","nvidia","openrouter"), help="direct one step")
+    sp.add_argument("--one-step", action="store_true", help="pause after one step per due task")
+    sp.add_argument("--on-validate-fail", choices=("retry", "park"), default="retry",
+                    help="retry (default): discard bad output and re-run within attempt "
+                         "bounds; park: keep output and pause at an approval gate")
+    sp.add_argument("--max-validate-retries", type=int, default=None,
+                    help="cap on validation failures per step (default 3); shared by "
+                         "retry and park modes")
+    sp.add_argument("--publish", action="store_true", help="update the vault status note")
+    sp.add_argument("--poll", type=float, default=5.0)
+    sp.set_defaults(fn=cmd_run)
+
+    sp = sub.add_parser("status"); add_db(sp)
+    sp.add_argument("task_id", nargs="?")
+    sp.set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser("result"); add_db(sp)
+    sp.add_argument("task_id")
+    sp.set_defaults(fn=cmd_result)
+
+    sp = sub.add_parser("usage"); add_db(sp)
+    sp.set_defaults(fn=cmd_usage)
+    sp = sub.add_parser("metrics"); add_db(sp)
+    sp.set_defaults(fn=cmd_metrics)
+
+    for name in ("approve", "reject"):
+        sp = sub.add_parser(name); add_db(sp)
+        sp.add_argument("task_id")
+        sp.add_argument("step", nargs="?", type=int, default=None,
+                        help="0-based step index; default = all pending gates")
+        sp.set_defaults(fn=cmd_review)
+    sp = sub.add_parser("providers")
+    sp.add_argument("--check-devin", action="store_true", help="query the installed CLI catalog")
+    sp.add_argument("--check-antigravity", action="store_true", help="check included Gemini quota")
+    sp.add_argument("--route", choices=["simulate", "local", "public"], default="local")
+    sp.set_defaults(fn=cmd_providers)
+    for name in ("handoff", "resume"):
+        sp = sub.add_parser(name)
+        add_db(sp)
+        sp.add_argument("task_id")
+        if name == "handoff":
+            sp.add_argument("--to", required=True, choices=handoff.TARGETS)
+        else:
+            sp.add_argument("--cancel", action="store_true", help="release without importing")
+        sp.set_defaults(fn=cmd_handoff)
+    sub.add_parser("vault-init").set_defaults(fn=cmd_vault_init)
+    args = p.parse_args(argv)
+    try:
+        return args.fn(args)
+    except (ValueError, LeaseLostError, KeyError, OSError) as exc:
+        p.error(f"{type(exc).__name__} — check provider, path and local-only vault settings")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

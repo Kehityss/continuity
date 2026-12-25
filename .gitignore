@@ -1,0 +1,23 @@
+# Databases and SQLite sidecars — never track task state
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Obsidian vault artifacts and generated vault notes
+.obsidian/
+AI Continuity - *.md
+
+# OS / editor noise
+nul
+%DB%
+Thumbs.db
+Desktop.ini
+*.log
