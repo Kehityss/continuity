@@ -396,6 +396,50 @@ press per direction. It is browser tooling only — **zero changes to
 - `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
   **150 tests, all pass, 0 skips**.
 
+## Browser-extension addendum (extension-v0.2.0)
+
+Second extension pass: Gemini (`gemini.google.com`) added as a third
+relay site and the fixed "Send to <other>" button generalized into a
+target picker. **Auto-bounce and selector self-test have NOT landed**
+(verified absent in preflight — no `auto_bounce` storage keys, no
+self-test UI) and were deliberately not added this pass. Still zero
+changes to `aicont/` Python code or the test suite.
+
+- `manifest.json`: `gemini.google.com` host permission + content
+  script entry; `content-gemini.js` site shim.
+- `selectors.json`: `gemini` entry with **best-effort, unverified
+  defaults** — `model-response` for last assistant message,
+  `rich-textarea div[contenteditable='true']` / `.ql-editor` /
+  `div[contenteditable='true']` cascade for the Quill-based composer,
+  `button[aria-label*='Send']` for send, Gemini-specific
+  `noise_selectors` (copy/regenerate/share/thumbs/citation/source/
+  draft chrome). Operator fixing via popup is expected on first use.
+- Target picker: overlay gains a `<select>` listing every *other*
+  supported site with an open tab (count shown when >1); default =
+  `last_target_site` in `chrome.storage.local`, persisted on send.
+  Button disabled + `no target tab open` when nothing to send to.
+  Background answers `aicont-targets` queries per site.
+- Gemini paste fallback: contenteditable inputs that leave the send
+  button disabled ~500ms into the poll get one
+  `execCommand('insertText')` retry (clear + insert through the
+  editor's own pipeline); polling continues to the 2s cap. Clipboard
+  API intentionally unused.
+- Multiple same-site tabs: most recently active (`lastAccessed`),
+  noted in status — unchanged policy, now per selected target.
+- Manual test for the operator: Load unpacked → open Devin, DeepSeek,
+  and Gemini tabs → fix Gemini selectors via popup → press Send on
+  each site to test all pairs (Devin→DeepSeek, Devin→Gemini,
+  DeepSeek→Gemini) with a short prompt; verify paste lands and send
+  clicks. No automated extension tests (Chrome DOM) — `node --check`
+  clean on all JS.
+- Python suite unchanged and still green (counts below).
+
+- `python -m unittest discover -s tests` → **155 tests, 154 pass,
+  1 opt-in Ollama skip, 0 failures** (count includes 5 tests from
+  unrelated uncommitted `test_agents.py` work present in the tree).
+- `AICONT_ENABLE_OLLAMA=1 python -m unittest discover -s tests` →
+  **155 tests, all pass, 0 skips**.
+
 ## Agent integration update
 
 The updated suite passed 63 of 63 tests in 6.778 seconds with live Ollama

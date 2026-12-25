@@ -3,13 +3,16 @@
 const SITE_PATTERNS = {
   devin: ['https://app.devin.ai/*'],
   deepseek: ['https://chat.deepseek.com/*'],
+  gemini: ['https://gemini.google.com/*'],
 };
-const LABEL = { devin: 'Devin', deepseek: 'DeepSeek' };
+const SITES = Object.keys(SITE_PATTERNS);
+const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini' };
 
 function siteOfUrl(url) {
   try {
     const u = new URL(url);
     if (u.hostname === 'chat.deepseek.com') return 'deepseek';
+    if (u.hostname === 'gemini.google.com') return 'gemini';
     if (u.hostname === 'app.devin.ai' || u.hostname.endsWith('.devin.ai')) {
       return 'devin';
     }
@@ -17,9 +20,15 @@ function siteOfUrl(url) {
   return null;
 }
 
+async function tabsForSite(site) {
+  return chrome.tabs.query({ url: SITE_PATTERNS[site] });
+}
+
 async function findTargetTab(toSite) {
-  const tabs = await chrome.tabs.query({ url: SITE_PATTERNS[toSite] });
-  if (!tabs.length) return { error: `target tab not open — open ${LABEL[toSite]} in another tab and retry` };
+  const tabs = await tabsForSite(toSite);
+  if (!tabs.length) {
+    return { error: `target tab not open — open ${LABEL[toSite]} in another tab and retry` };
+  }
   let target = tabs[0];
   let multiple = false;
   if (tabs.length > 1) {
@@ -32,7 +41,26 @@ async function findTargetTab(toSite) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || msg.type !== 'aicont-relay') return false;
+  if (!msg || typeof msg !== 'object') return false;
+
+  // Overlay asks which other sites currently have open tabs.
+  if (msg.type === 'aicont-targets') {
+    (async () => {
+      const fromSite = msg.site || siteOfUrl(sender.tab && sender.tab.url);
+      const targets = [];
+      for (const site of SITES) {
+        if (site === fromSite) continue;
+        try {
+          const tabs = await tabsForSite(site);
+          if (tabs.length) targets.push({ site, count: tabs.length });
+        } catch (e) { /* site not queryable — skip */ }
+      }
+      sendResponse({ ok: true, targets });
+    })();
+    return true;
+  }
+
+  if (msg.type !== 'aicont-relay') return false;
 
   (async () => {
     const fromTab = sender.tab;
@@ -45,7 +73,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, error: 'origin not in host_permissions' });
       return;
     }
-    const toSite = fromSite === 'devin' ? 'deepseek' : 'devin';
+    const toSite = msg.target;
+    if (!toSite || !SITE_PATTERNS[toSite] || toSite === fromSite) {
+      sendResponse({ ok: false, error: 'invalid_target' });
+      return;
+    }
     const text = typeof msg.text === 'string' ? msg.text : '';
     if (!text) {
       sendResponse({ ok: false, error: 'empty_message' });

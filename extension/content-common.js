@@ -2,17 +2,20 @@
 (function () {
   'use strict';
 
-  const SITE = window.AICONT_SITE; // 'devin' | 'deepseek' (set by site shim)
-  const OTHER = SITE === 'devin' ? 'deepseek' : 'devin';
-  const OTHER_LABEL = OTHER === 'deepseek' ? 'DeepSeek' : 'Devin';
+  const SITE = window.AICONT_SITE; // 'devin' | 'deepseek' | 'gemini'
+  const SITES = ['devin', 'deepseek', 'gemini'];
+  const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini' };
   const MAX_CHARS = 50000;
   const SEND_WAIT_MS = 2000;
   const PASTE_SETTLE_MS = 100;
+  const EXEC_FALLBACK_MS = 500;
 
   let settings = { selectors: {}, overlay: {} };
   let overlayEl = null;
   let statusEl = null;
   let btnEl = null;
+  let selectEl = null;
+  let targets = []; // [{site, count}] — other sites with open tabs
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -32,11 +35,12 @@
       'aicont_selectors',
       'aicont_overlay',
       'aicont_pos',
+      'last_target_site',
     ]);
     const defaults = await fetchDefaults();
-    const saved = (stored.aicont_selectors) || {};
+    const saved = stored.aicont_selectors || {};
     const selectors = {};
-    for (const site of ['devin', 'deepseek']) {
+    for (const site of SITES) {
       selectors[site] = Object.assign(
         {},
         defaults[site] || {},
@@ -46,10 +50,11 @@
     settings = {
       selectors,
       overlay: Object.assign(
-        { devin: true, deepseek: true },
+        { devin: true, deepseek: true, gemini: true },
         stored.aicont_overlay || {}
       ),
       pos: stored.aicont_pos || {},
+      lastTarget: stored.last_target_site || null,
     };
   }
 
@@ -111,6 +116,15 @@
 
   // ---------- paste + send (target side) ----------
 
+  function dispatchInputEvents(input, text) {
+    input.dispatchEvent(new InputEvent('input', {
+      bubbles: true,
+      inputType: 'insertText',
+      data: text,
+    }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
   async function pasteAndSend(text) {
     const spec = settings.selectors[SITE] || {};
 
@@ -123,26 +137,42 @@
       return { ok: false, error: `send_button not found (${spec.send_button})` };
     }
 
+    // Step (a): direct value/textContent set + events.
     input.focus();
     if (input.isContentEditable) {
       input.textContent = text;
     } else {
       input.value = text;
     }
-    const ev = new InputEvent('input', {
-      bubbles: true,
-      inputType: 'insertText',
-      data: text,
-    });
-    input.dispatchEvent(ev);
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-
+    dispatchInputEvents(input, text);
     await sleep(PASTE_SETTLE_MS);
 
-    // Send button may be disabled until the UI registers the input.
-    const deadline = Date.now() + SEND_WAIT_MS;
+    // Step (b): for contenteditable (e.g. Gemini's Quill editor), if the
+    // send button is still disabled after ~500ms, retry via
+    // execCommand('insertText') which fires the editor's own input
+    // pipeline. Clipboard API is intentionally not used (needs a user
+    // gesture the extension does not have).
+    const started = Date.now();
+    const deadline = started + SEND_WAIT_MS;
     let btn = queryFirstSafe(spec.send_button) || sendBtn;
-    while (!isEnabled(btn) && Date.now() < deadline) {
+    let execTried = false;
+    while (Date.now() < deadline) {
+      if (isEnabled(btn)) break;
+      if (
+        !execTried &&
+        input.isContentEditable &&
+        Date.now() - started >= EXEC_FALLBACK_MS
+      ) {
+        execTried = true;
+        try {
+          input.focus();
+          input.textContent = '';
+          document.execCommand('insertText', false, text);
+          dispatchInputEvents(input, text);
+        } catch (e) { /* execCommand unsupported — keep polling */ }
+        btn = queryFirstSafe(spec.send_button) || btn;
+        continue;
+      }
       await sleep(50);
       btn = queryFirstSafe(spec.send_button) || btn;
     }
@@ -151,6 +181,56 @@
     }
     btn.click();
     return { ok: true };
+  }
+
+  // ---------- target discovery ----------
+
+  async function refreshTargets() {
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'aicont-targets',
+        site: SITE,
+      });
+      targets = (res && res.targets) || [];
+    } catch (e) {
+      targets = [];
+    }
+    renderTargetPicker();
+  }
+
+  function renderTargetPicker() {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    selectEl.innerHTML = '';
+    for (const t of targets) {
+      const opt = document.createElement('option');
+      opt.value = t.site;
+      opt.textContent = LABEL[t.site] + (t.count > 1 ? ` (${t.count} tabs)` : '');
+      selectEl.appendChild(opt);
+    }
+    const wanted =
+      (prev && targets.some((t) => t.site === prev) && prev) ||
+      (settings.lastTarget && targets.some((t) => t.site === settings.lastTarget)
+        ? settings.lastTarget
+        : targets.length ? targets[0].site : '');
+    if (wanted) selectEl.value = wanted;
+    updateButtonLabel();
+  }
+
+  function currentTarget() {
+    return selectEl ? selectEl.value : '';
+  }
+
+  function updateButtonLabel() {
+    if (!btnEl) return;
+    const t = currentTarget();
+    if (!t || !targets.length) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Send ➜';
+    } else {
+      btnEl.disabled = false;
+      btnEl.textContent = `Send to ${LABEL[t] || t} ➜`;
+    }
   }
 
   // ---------- overlay ----------
@@ -180,9 +260,20 @@
     hide.textContent = '×';
     hide.title = 'hide overlay (re-enable in extension popup)';
 
+    const mid = document.createElement('div');
+    mid.className = 'aicont-mid';
+
+    selectEl = document.createElement('select');
+    selectEl.className = 'aicont-target';
+    selectEl.title = 'relay target';
+    selectEl.addEventListener('change', updateButtonLabel);
+
     btnEl = document.createElement('button');
     btnEl.className = 'aicont-btn';
-    btnEl.textContent = `Send to ${OTHER_LABEL} ➜`;
+    btnEl.textContent = 'Send ➜';
+
+    mid.appendChild(selectEl);
+    mid.appendChild(btnEl);
 
     statusEl = document.createElement('div');
     statusEl.className = 'aicont-status';
@@ -190,7 +281,7 @@
     top.appendChild(grip);
     top.appendChild(hide);
     overlayEl.appendChild(top);
-    overlayEl.appendChild(btnEl);
+    overlayEl.appendChild(mid);
     overlayEl.appendChild(statusEl);
     document.documentElement.appendChild(overlayEl);
 
@@ -249,38 +340,52 @@
       if (overlayEl) { overlayEl.remove(); overlayEl = null; }
       return;
     }
-    if (!overlayEl && document.documentElement) buildOverlay();
+    if (!overlayEl && document.documentElement) {
+      buildOverlay();
+      refreshTargets().then(() => {
+        if (!targets.length) {
+          setStatus('no target tab open', 'error');
+        }
+      });
+    }
   }
 
   // ---------- single-press flow ----------
 
   async function onSendClick() {
-    if (!btnEl) return;
+    if (!btnEl || btnEl.disabled) return;
+    const target = currentTarget();
+    if (!target) {
+      setStatus('no target tab open', 'error');
+      return;
+    }
     btnEl.disabled = true;
-    setStatus('reading…');
+    setStatus(`reading…`);
     try {
       const text = extractMessage();
       if (!text) {
         setStatus('error: empty message', 'error');
         return;
       }
-      setStatus(`sending to ${OTHER_LABEL}…`);
+      setStatus(`sending to ${LABEL[target] || target}…`);
       const res = await chrome.runtime.sendMessage({
         type: 'aicont-relay',
         site: SITE,
+        target: target,
         text: text,
       });
       if (res && res.ok) {
+        chrome.storage.local.set({ last_target_site: target });
         // Final status arrives via 'aicont-status' from background;
         // show a fallback in case it doesn't.
-        setStatus(`sent ✓ — switched to ${OTHER_LABEL}`, 'ok');
+        setStatus(`sent ✓ — switched to ${LABEL[target] || target}`, 'ok');
       } else {
         setStatus('error: ' + ((res && res.error) || 'unknown'), 'error');
       }
     } catch (e) {
       setStatus('error: ' + (e && e.message ? e.message : String(e)), 'error');
     } finally {
-      btnEl.disabled = false;
+      refreshTargets(); // re-enable if a target exists
     }
   }
 

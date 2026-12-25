@@ -652,10 +652,11 @@ implicitly on any open).
 
 `extension/` contains an optional Manifest V3 Chrome extension —
 "AI-Continuity Relay" — that is a convenience wrapper around the
-Devin and DeepSeek chat UIs, completely independent of the `aicont`
-Python core. One overlay button per chat tab reads the last assistant
-message and pastes it into the other site's tab, clicks send, and
-switches focus — one press per direction, no popup action. See
+Devin, DeepSeek, and Gemini chat UIs, completely independent of the
+`aicont` Python core. One overlay button per chat tab reads the last
+assistant message and pastes it into a target site chosen from a
+dropdown, clicks send, and switches focus — one press per direction,
+no popup action. See
 `extension/README.md` for install and selector-maintenance notes; it
 is ToS-risky and selector-fragile by nature.
 

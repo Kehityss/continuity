@@ -1,6 +1,6 @@
 'use strict';
 
-const SITES = ['devin', 'deepseek'];
+const SITES = ['devin', 'deepseek', 'gemini'];
 const STORE_KEY = 'aicont_selectors';
 const OVERLAY_KEY = 'aicont_overlay';
 

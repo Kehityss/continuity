@@ -6,7 +6,8 @@
   "permissions": ["tabs", "scripting", "storage"],
   "host_permissions": [
     "https://*.devin.ai/*",
-    "https://chat.deepseek.com/*"
+    "https://chat.deepseek.com/*",
+    "https://gemini.google.com/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -23,12 +24,22 @@
       "js": ["content-deepseek.js", "content-common.js"],
       "css": ["overlay.css"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content-gemini.js", "content-common.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
     }
   ],
   "web_accessible_resources": [
     {
       "resources": ["selectors.json"],
-      "matches": ["https://app.devin.ai/*", "https://chat.deepseek.com/*"]
+      "matches": [
+        "https://app.devin.ai/*",
+        "https://chat.deepseek.com/*",
+        "https://gemini.google.com/*"
+      ]
     }
   ],
   "action": {
