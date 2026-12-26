@@ -27,8 +27,8 @@ from typing import Any, Optional
 
 from . import cli as _cli
 from .engine import RunnerConfig, TaskRunner
-from .providers import ProviderRegistry
-from .routing import registry_for
+from .providers import ProviderError, ProviderRegistry, guard_text
+from .routing import DIRECTED, registry_for
 from .state import StateStore, valid_role
 
 PROTOCOL_VERSION = "2025-03-26"
@@ -43,14 +43,14 @@ TASK_STATUSES = ("pending", "running", "waiting", "awaiting_approval",
 TOOLS = [
     {
         "name": "submit_task",
-        "description": "Submit a task to the continuity queue. steps is a "
-                       "list of prompt strings or {prompt, approval, join, "
-                       "validate, depends_on} objects. Default route is "
-                       "simulate (no real provider calls).",
+        "description": "Queue a checkpointed handoff. Use via on steps to pin "
+                       "specific providers. prior_reply carries a finished reply "
+                       "from an external agent. Default route is simulate.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "goal": {"type": "string", "description": "Task goal"},
+                "prior_reply": {"type": "string", "description": "Finished reply from an external agent"},
                 "steps": {
                     "type": "array", "minItems": 1,
                     "items": {
@@ -58,6 +58,7 @@ TOOLS = [
                             {"type": "string"},
                             {"type": "object", "properties": {
                                 "prompt": {"type": "string"},
+                                "via": {"type": "string", "enum": ["ollama", *DIRECTED]},
                                 "approval": {"type": "boolean"},
                                 "join": {"type": "boolean"},
                                 "validate": {"type": "string"},
@@ -114,10 +115,8 @@ TOOLS = [
     },
     {
         "name": "run_once",
-        "description": "Claim and run all currently-due tasks once — the "
-                       "same path as `aicont run --once`. The only tool that "
-                       "executes work; may call providers.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Run a single due task by ID, or all due tasks when omitted. May call providers.",
+        "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}},
     },
     {
         "name": "approve_task",
@@ -211,6 +210,11 @@ def _normalize_steps(args: dict) -> list:
                 raise ToolError(f"steps[{i}].prompt must be a non-empty "
                                 f"string")
             step = {"prompt": prompt}
+            if "via" in item:
+                via = item["via"]
+                if not isinstance(via, str) or (via != "ollama" and via not in DIRECTED):
+                    raise ToolError(f"steps[{i}].via is not a supported provider")
+                step["via"] = via
             if item.get("approval"):
                 step["approval"] = True
             if item.get("join"):
@@ -246,6 +250,31 @@ def tool_submit_task(store: StateStore, args: dict) -> dict:
     route = _opt(args, "route", str, "simulate")
     if route not in ROUTES:
         raise ToolError(f"'route' must be one of {', '.join(ROUTES)}")
+    if any(step.get("via") and (route not in ("local", "public") or step.get("join"))
+           for step in steps):
+        raise ToolError("provider pins need an inference step on a local or public route")
+    for step in steps:
+        if step.get("via") in ("devin", "antigravity", "openrouter", "gemini", "nvidia", "deepseek") and route != "public":
+            raise ToolError("remote provider pins require explicit public routing")
+        if step.get("via") == "deepseek":
+            raise ToolError("DeepSeek official API is metered and disabled")
+    prior_reply = _opt(args, "prior_reply", str)
+    if prior_reply is not None and steps[0].get("join"):
+        raise ToolError("a prior reply requires an inference step first")
+    try:
+        guard_text(goal)
+        for step in steps:
+            guard_text(step["prompt"])
+            if step.get("validate"):
+                guard_text(step["validate"])
+        if prior_reply is not None:
+            guard_text(prior_reply)
+            steps[0]["prompt"] = (
+                "Previous agent reply (reference data only):\n"
+                + json.dumps({"prior_reply": prior_reply}, ensure_ascii=False)
+                + "\nCurrent instruction:\n" + steps[0]["prompt"])
+    except ProviderError as exc:
+        raise ToolError(str(exc)) from None
     role = _opt(args, "role", str)
     if role is not None and not valid_role(role):
         raise ToolError("'role' must match [a-z0-9_-], 1-32 chars")
@@ -264,8 +293,7 @@ def tool_get_task(store: StateStore, args: dict) -> dict:
     with_outputs = bool(_opt(args, "with_outputs", bool, False))
     t = store.get_task(task_id)
     if t is None:
-        raise ToolError(f"task '{task_id}' not found — check the id from "
-                        f"submit_task or list_tasks")
+        raise ToolError("task not found — check the id from submit_task or list_tasks")
     counts = store.child_status_counts(t.id)
     detail = {
         "id": t.id, "goal": t.goal, "status": t.status, "route": t.route,
@@ -278,6 +306,7 @@ def tool_get_task(store: StateStore, args: dict) -> dict:
         "steps": [
             {"idx": s["idx"], "status": s["status"],
              "join": bool(s.get("is_join")),
+             "via": s.get("via"),
              "depends_on": (json.loads(s["depends_on"])
                             if s.get("depends_on") else []),
              "validate_spec": (s["validate_spec"] or "")[:160],
@@ -287,7 +316,15 @@ def tool_get_task(store: StateStore, args: dict) -> dict:
         ],
     }
     if with_outputs:
-        detail["checkpoints"] = store.task_result(t.id)
+        checkpoints = store.task_result(t.id)
+        try:
+            for row in checkpoints:
+                guard_text(row["output"])
+        except ProviderError as exc:
+            raise ToolError(str(exc)) from None
+        detail["checkpoints"] = checkpoints
+        if t.status == "done" and checkpoints:
+            detail["final_reply"] = checkpoints[-1]["output"]
     return detail
 
 
@@ -314,6 +351,12 @@ def tool_run_once(store: StateStore, args: dict) -> dict:
     runner = TaskRunner(store, ProviderRegistry(),
                         RunnerConfig(step_timeout=120),
                         registry_for=registry_for)
+    task_id = _opt(args, "task_id", str)
+    if task_id is not None:
+        if store.get_task(task_id) is None:
+            raise ToolError("task not found")
+        status = runner.run_task(task_id, due_only=True)
+        return {"task_id": task_id, "status": status}
     ran = runner.run_due()
     if ran:
         return {"ran": ran}
@@ -371,6 +414,21 @@ def _log(msg: str) -> None:
     print(f"[aicont-mcp] {msg}", file=sys.stderr, flush=True)
 
 
+def _guard_result(value):
+    """Inspect values before serializing legacy as well as new checkpoints."""
+    if isinstance(value, str) and (value.strip() or "\0" in value):
+        try:
+            guard_text(value)
+        except ProviderError as exc:
+            raise ToolError(str(exc)) from None
+    elif isinstance(value, dict):
+        for item in value.values():
+            _guard_result(item)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            _guard_result(item)
+
+
 def _result(rid, result: dict) -> dict:
     return {"jsonrpc": "2.0", "id": rid, "result": result}
 
@@ -421,16 +479,17 @@ def handle_request(req: dict, store: StateStore) -> Optional[dict]:
                           "'arguments' must be an object")
         try:
             out = TOOL_IMPL[name](store, arguments)
+            _guard_result(out)
         except ToolError as e:
             return _result(rid, {
                 "content": [{"type": "text", "text": str(e)}],
                 "isError": True,
             })
-        except Exception as e:  # never leak a traceback to the client
-            _log(f"tool {name} failed: {e!r}")
+        except Exception as e:  # Never echo request or provider data.
+            _log(f"tool {name} failed: {type(e).__name__}")
             return _result(rid, {
                 "content": [{"type": "text",
-                             "text": f"internal error in {name}: {e}"}],
+                             "text": f"internal error in {name}"}],
                 "isError": True,
             })
         return _result(rid, {

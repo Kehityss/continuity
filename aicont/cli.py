@@ -33,7 +33,7 @@ from . import handoff, vault
 from .agents import devin_catalog
 from .local import data_dir
 from .providers import InstalledOllama, ProviderRegistry
-from .routing import directed, registry_for, antigravity_status
+from .routing import DIRECTED, directed, registry_for, antigravity_status
 from .state import (
     CURRENT_SCHEMA_VERSION, LeaseLostError, MIGRATIONS, StateStore,
     schema_status, valid_role,
@@ -480,8 +480,7 @@ def main(argv=None) -> int:
     sp = sub.add_parser("run"); add_db(sp)
     sp.add_argument("--once", action="store_true")
     sp.add_argument("--task-id", help="process only this task once")
-    sp.add_argument("--via", choices=("ollama","codex","opencode","devin","antigravity","llama.cpp",
-                                      "lmstudio","nvidia","openrouter"), help="direct one step")
+    sp.add_argument("--via", choices=("ollama", *DIRECTED), help="direct an unpinned step")
     sp.add_argument("--one-step", action="store_true", help="pause after one step per due task")
     sp.add_argument("--on-validate-fail", choices=("retry", "park"), default="retry",
                     help="retry (default): discard bad output and re-run within attempt "

@@ -6,19 +6,19 @@ const dir=path.resolve(process.argv[2] || 'extension');
 const rd=f=>fs.readFileSync(path.join(dir,f),'utf8');
 {
   const manifest=JSON.parse(rd('manifest.json'));
-  assert.equal(manifest.version,'0.6.0','manifest version');
+  assert.equal(manifest.version,'0.6.6','manifest version');
   for(const p of ['scripting','clipboardWrite']) assert.ok(manifest.permissions.includes(p),'perm '+p);
-  for(const h of ['https://chatgpt.com/*','https://chat.openai.com/*','https://gemini.google.com/*','https://chat.deepseek.com/*','https://app.devin.ai/*'])
+  for(const h of ['https://chatgpt.com/*','https://chat.openai.com/*','https://gemini.google.com/*','https://chat.deepseek.com/*','https://app.devin.ai/*','https://claude.ai/*'])
     assert.ok(manifest.host_permissions.includes(h),'host '+h);
   const cg=manifest.content_scripts.find(cs=>cs.matches.some(m=>m.includes('chatgpt')));
   assert.deepEqual(cg.js,['content-chatgpt.js','extractors.js','content-common.js']);
-  for(const s of ['devin','deepseek','gemini']){
-    const cs=manifest.content_scripts.find(c=>c.matches.some(m=>m.includes(s==='devin'?'app.devin.ai':s==='deepseek'?'chat.deepseek':'gemini.google')));
+  for(const s of ['devin','deepseek','gemini','claude']){
+    const cs=manifest.content_scripts.find(c=>c.matches.some(m=>m.includes(s==='devin'?'app.devin.ai':s==='deepseek'?'chat.deepseek':s==='claude'?'claude.ai':'gemini.google')));
     assert.deepEqual(cs.js,[`content-${s}.js`,'extractors.js','content-common.js'],s+' script order');
   }
 
   const sel=JSON.parse(rd('selectors.json'));
-  for(const s of ['chatgpt','gemini','deepseek','devin']) assert.ok(sel[s],s+' exists');
+  for(const s of ['chatgpt','gemini','deepseek','devin','claude']) assert.ok(sel[s],s+' exists');
   for(const s of Object.keys(sel)) for(const k of ['input_box','send_button','last_assistant_message','stop_generating','noise_selectors'])
     assert.ok(Array.isArray(sel[s][k]),s+'.'+k+' is array');
   assert.ok(sel.chatgpt.input_box.some(x=>x.includes('prompt-textarea')),'chatgpt legacy');
@@ -26,7 +26,7 @@ const rd=f=>fs.readFileSync(path.join(dir,f),'utf8');
   assert.ok(!sel.gemini.send_button[0].includes('data-test-id'),'gemini first send is inner button');
 
   const popup=rd('popup.html');
-  assert.ok(popup.includes('v0.6.0')||popup.includes('version-badge'),'version badge');
+  assert.ok(popup.includes('v0.6.5')||popup.includes('version-badge'),'version badge');
   for(const t of ['Copy','Check this tab','Export','Import']) assert.ok(popup.toLowerCase().includes(t.toLowerCase()),'popup has '+t);
   assert.ok(!/class="chatgpt-site-row"[^>]*class="chat"|class="chat"[^>]*chatgpt/.test(popup),'chatgpt row not .chat in html');
 
@@ -49,13 +49,13 @@ const rd=f=>fs.readFileSync(path.join(dir,f),'utf8');
 }
 
 (async()=>{
-const ctx=await chromium.launchPersistentContext('',{channel:'chromium',headless:true,args:['--disable-extensions-except='+dir,'--load-extension='+dir],viewport:{width:800,height:720}});
+const ctx=await chromium.launchPersistentContext('',{channel:'chromium',headless:true,args:['--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-extensions-except='+dir,'--load-extension='+dir],viewport:{width:800,height:720}});
 try{
 ctx.setDefaultTimeout(10000);
 const worker=ctx.serviceWorkers()[0]||await ctx.waitForEvent('serviceworker');
 const base=worker.url().replace('background.js','');
 const fixture=`<html><body>
-<div data-slot="message">DEVIN_MSG: The two recovery tests passed. Your changes are ready for a second review.</div>
+<div data-slot="message" data-message-author="devin">DEVIN_MSG: The two recovery tests passed. Your changes are ready for a second review.</div>
 <model-response>GEMINI_MSG: The two recovery tests passed. Your changes are ready for a second review.</model-response>
 <div class="ds-message"><div class="ds-markdown">DEEPSEEK_MSG: The two recovery tests passed. Your changes are ready for a second review.</div></div>
 <div data-turn-key="t1"><h4 data-conversation-role="assistant">ChatGPT</h4><div class="markdown prose">CHATGPT_MSG: The two recovery tests passed. Your changes are ready for a second review.</div></div>
@@ -85,7 +85,7 @@ await popup.reload();
 await popup.locator('#send:enabled').waitFor();
 
 assert.equal(await popup.locator('#preview').innerText(), 'DEVIN_MSG: The two recovery tests passed. Your changes are ready for a second review.');
-assert.equal(await popup.locator('.chat').count(),2);
+assert.equal(await popup.locator('.chat').count(),3);
 assert.equal(await popup.locator('.chatgpt-site-row').count(),0);
 assert.equal(await popup.locator('textarea:visible').count(),0);
 await popup.click('#settings');
@@ -111,10 +111,29 @@ await popup.click('#send');await target.locator('[data-sent="Updated reply: The 
 console.log('stale preview, draft and send passed');
 await source.click('[title="Minimize"]');await source.click('[title="Expand"]');
 await source.selectOption('.aicont-target','deepseek');
-let prompt='';source.once('dialog',async dialog=>{prompt=dialog.message();await dialog.dismiss()});
-await source.click('.aicont-bounce-btn');assert.match(prompt,/4 messages/);await source.click('.aicont-btn');
+const confirmation=source.waitForEvent('dialog').then(async dialog=>{await dialog.dismiss();return dialog.message()});
+await source.click('.aicont-bounce-btn');assert.match(await confirmation,/4 messages/);await source.click('.aicont-btn');
 await other.locator('[data-sent="Updated reply: The two recovery tests passed. Your changes are ready."]').waitFor();
 await other.fill('textarea','');
+// A selection beats the final response. A real browser copy survives deselection.
+await source.bringToFront();
+await source.fill('textarea','explicit selection');
+await source.locator('textarea').selectText();
+await source.click('.aicont-btn');
+await other.locator('[data-sent="explicit selection"]').waitFor();
+await other.fill('textarea','');
+await source.bringToFront();
+await source.locator('.aicont-btn:enabled').waitFor();
+await source.fill('textarea','fresh copy');
+await source.evaluate(()=>document.addEventListener('copy',e=>{document.body.dataset.copySeen=String(e.isTrusted);},{once:true}));
+await source.locator('textarea').selectText();
+await source.locator('textarea').press('Control+c');
+assert.equal(await source.locator('body').getAttribute('data-copy-seen'),'true');
+await source.fill('textarea','');
+await source.click('.aicont-btn');
+await other.locator('[data-sent="fresh copy"]').waitFor();
+await other.fill('textarea','');
+console.log('highlight and fresh copy passed');
 await source.locator('[data-slot=message]').evaluate(el=>{
   el.textContent='Hello\n'.repeat(20000)+'END';
 });
@@ -153,11 +172,25 @@ const extResults=await extPage.evaluate(()=>{
   const r3=window.AIContExtractors.deepseek(doc(`<div class="ds-message"><div class="ds-markdown"><div class="ds-think-content">secret reasoning</div>${long} DS</div></div>`),{});
   out.deepseek={ok:r3.ok,has:!!(r3.text||'').includes('DS'),noThink:!(r3.text||'').includes('secret')};
   // Devin best-effort.
-  const r4=window.AIContExtractors.devin(doc(`<div data-slot="thread-column"><div data-slot="message">${long} DEVIN</div></div>`),{});
+  const r4=window.AIContExtractors.devin(doc(`<div data-slot="thread-column"><div data-slot="message" data-message-author="devin">${long} DEVIN</div></div>`),{});
   out.devin={ok:r4.ok,has:!!(r4.text||'').includes('DEVIN')};
   // Short text -> extractor_empty.
   const r5=window.AIContExtractors.chatgpt(doc(`<div data-message-author-role="assistant">hi</div>`),{});
   out.short_empty=r5.ok===false&&r5.errorCode==='extractor_empty';
+  for (const [site, first, pending] of [
+    ['devin','<div data-message-author="devin">'+long+'</div>', '<div data-message-author="user">'+long+'</div>'],
+    ['deepseek','<div class="ds-message"><div class="ds-markdown">'+long+'</div></div>', '<div class="ds-message">new question</div>'],
+    ['gemini','<model-response>'+long+'</model-response>', '<user-query>new question</user-query>'],
+    ['chatgpt','<div data-message-author-role="assistant">'+long+'</div>', '<div data-message-author-role="user">'+long+'</div>']
+  ]) {
+    const extract = html => window.AIContExtractors[site](doc(html), {});
+    const extra = '<pre>large diff</pre><div role="log">private output</div><button>Copy</button><div class="reasoning">thought</div>';
+    if (extract(first + pending).ok || extract(first.replace(long, extra)).ok ||
+        extract(first.replace(long, 'Tip: Hide or show the sidebar (Ctrl B)')).ok ||
+        extract(first.replace(long, long+extra)).text !== long ||
+        extract('<div aria-busy="true">'+first+'</div>').ok ||
+        extract('<aside>'+first+'</aside>').ok) throw new Error('unsafe turn: '+site);
+  }
   return out;
 });
 assert.equal(extResults.chatgpt_dedupe.ok,true,'chatgpt extractor ok');

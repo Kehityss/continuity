@@ -35,11 +35,19 @@
     "timeout_ms": 30000,
     "stable_polls": 2
   },
-  "cdp_ports": {
-    "chatgpt": 9229,
-    "devin": 9222,
-    "antigravity": 9224
-  },
+    "cdp_ports": {
+      "chatgpt": 9229,
+      "devin": 9222,
+      "antigravity": 9224,
+      "claude": 9226
+    },
+    "ocr": {
+      "enabled": true,
+      "scale": 1.5,
+      "tesseract_psm": 6,
+      "tesseract_timeout_ms": 4000,
+      "max_scroll_steps": 4
+    },
   "apps": {
     "DeepSeek": {
       "final_answer_patterns": ["ds-message"],
@@ -52,6 +60,14 @@
     "ChatGPT": {
       "final_answer_patterns": ["markdown", "prosemirror", "clipboard-copy"],
       "ignore_patterns": ["copy", "read aloud", "good response", "edit message", "timestamp"]
+    },
+    "Claude": {
+      "final_answer_patterns": ["font-claude-response", "font-claude-message", "prosemirror", "clipboard-copy"],
+      "ignore_patterns": ["copy", "retry", "thinking", "searching the web", "artifact", "download", "publish", "good response", "bad response"]
+    },
+    "Claude Web": {
+      "final_answer_patterns": ["font-claude-response", "font-claude-message", "prosemirror", "clipboard-copy"],
+      "ignore_patterns": ["copy", "retry", "thinking", "searching the web", "artifact", "download", "publish", "good response", "bad response"]
     },
     "Devin": {
       "final_answer_patterns": ["slate", "markdown", "clipboard-copy"],

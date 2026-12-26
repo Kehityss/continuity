@@ -87,18 +87,16 @@
   },
   "devin": {
     "input_box": [
-      "textarea[placeholder]",
-      "[contenteditable='true'][role='textbox']",
+      "[data-slate-editor='true'][contenteditable='true']",
+      "[data-slot='composer'] textarea",
       "[data-slot='composer'] [contenteditable='true']",
-      "div.ProseMirror",
-      "[contenteditable='true']",
-      "textarea"
+      "form .ProseMirror[contenteditable='true']",
+      "textarea[placeholder*='message' i]"
     ],
     "send_button": [
-      "button[type='submit']",
-      "button[aria-label*='Send' i]",
-      "[data-slot='send'] button",
-      "[class*='send' i]"
+      "button[aria-label='Send' i]",
+      "button[aria-label='Send message' i]",
+      "[data-slot='send'] button"
     ],
     "last_assistant_message": [
       "[data-message-author='devin'] .prose-main",
@@ -116,5 +114,34 @@
       "[class*='stop' i]"
     ],
     "noise_selectors": ["button", "svg", "time"]
+  },
+  "claude": {
+    "input_box": [
+      "fieldset div.ProseMirror[contenteditable='true']",
+      "div[contenteditable='true'].ProseMirror",
+      "[data-testid='chat-input'][contenteditable='true']"
+    ],
+    "send_button": [
+      "button[aria-label='Send message' i]",
+      "button[aria-label='Send Message' i]",
+      "button[aria-label*='Send' i]"
+    ],
+    "last_assistant_message": [
+      ".font-claude-response",
+      ".font-claude-message",
+      "[data-is-streaming='false'] .font-claude-message"
+    ],
+    "stop_generating": [
+      "button[aria-label='Stop response' i]",
+      "button[aria-label*='Stop' i]"
+    ],
+    "noise_selectors": [
+      "button",
+      "svg",
+      "time",
+      ".sr-only",
+      "[data-testid='thinking-block']",
+      "[class*='thinking' i]"
+    ]
   }
 }

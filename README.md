@@ -66,13 +66,11 @@ that exits unexpectedly leaves its task reclaimable after lease expiry.
   with [price caps](https://openrouter.ai/docs/guides/routing/provider-selection)
   of zero for input, output and requests. The underlying free model may
   vary. No paid model, proxy, redirects, gateway or tool plugins are requested.
-  Supply `OPENROUTER_API_KEY` in the worker environment or explicitly allow
-  use of the existing OpenCode OpenRouter entry with the switch below.
+  Supply `OPENROUTER_API_KEY` in the worker environment.
   Optional local Codex and direct Ollama follow. Missing remote credentials
   leave the local chain available.
 
 ```powershell
-$env:AICONT_USE_OPENCODE_KEY = '1'
 python -B -m aicont.cli providers --route public
 python -B -m aicont.demo --public
 ```
@@ -744,6 +742,59 @@ claim; `run_once` is the only tool that executes work (same path as
 `run --once`). Bad arguments return `-32602` naming the field and the
 fix; unknown tools return `-32601`.
 
+### Zero-cost provider handoffs
+
+Configure the same stdio server and database in each MCP-capable agent. Use
+`submit_task` to queue text-only work and `run_once` with the returned
+`task_id` to run that task. Provider pins are stored with each step, and
+completed checkpoints are passed forward as reference data. If a pinned
+provider is unavailable, the task waits. Use `get_task` with
+`with_outputs: true` to read `final_reply` from a completed task.
+
+```json
+{
+  "goal": "Review the implementation summary",
+  "route": "public",
+  "prior_reply": "An external agent added a parser and its tests.",
+  "steps": [
+    {"via": "devin", "prompt": "Identify gaps in the summary."},
+    {"via": "openrouter", "prompt": "Review Devin's findings and produce a final reply."}
+  ]
+}
+```
+
+The optional `prior_reply` can come from an agent that calls MCP without
+having a registered inference adapter. Select `local` for private work and
+use local providers. Select `public` only for content approved for external
+processing. The queue stores accepted prompts and replies in plaintext.
+Credential checks equivalent to desktop `Bridge.Guard` run at the MCP and
+provider boundaries. Supply credentials in the server's environment, or
+inject them into that environment from your local secret manager.
+
+| Step pin | Configuration |
+| --- | --- |
+| `openrouter` | Set `OPENROUTER_API_KEY`. The default model is `openrouter/free`. Set `AICONT_OPENROUTER_MODEL` to a specific `:free` ID if desired. Requests enforce zero price caps. |
+| `gemini` | Set `AICONT_GEMINI_FREE=1`, `AICONT_GEMINI_MODEL` to a free-tier model ID, and `GEMINI_API_KEY` for a dedicated project with billing disabled. Supply a short-lived Google Cloud OAuth token via `AICONT_GOOGLE_BILLING_TOKEN` with API Keys lookup and Cloud Billing project-read permissions. Each inference verifies the API key's project and checks that billing is disabled and no billing account is attached. |
+| `deepseek` | The official endpoint is metered, so the ₹0 policy blocks it even when `DEEPSEEK_API_KEY` is set. |
+| `self-hosted` | Set `AICONT_ENABLE_SELF_HOSTED=1`, `AICONT_SELF_HOSTED_URL=http://127.0.0.1:<port>`, and `AICONT_SELF_HOSTED_MODEL`. Use a trusted local open-weight model server. Set `AICONT_SELF_HOSTED_API_KEY` if the local server requires it. The endpoint is restricted to literal loopback. |
+
+Use the existing Colab and Kaggle notebooks for interactive work and bring
+the finished text back as `prior_reply`. Free notebook sessions do not
+provide a supported persistent relay endpoint.
+
+Run verification from the repository root:
+
+```powershell
+python -B -m unittest tests.test_provider_handoff tests.test_routing tests.test_mcp tests.test_migrations
+python -B -m unittest discover -s tests
+python -B -m scripts.verify_provider_handoff
+```
+
+The last command needs a running local Ollama instance with
+`qwen2.5-coder:1.5b` already installed. It uses a temporary database and
+exercises a native Ollama step followed by the loopback OpenAI-compatible
+step. It does not call cloud services.
+
 ## Design lineage
 
 Three upstream projects informed this pass: **obsidian-clipper**
@@ -789,3 +840,8 @@ snapshot, reference, verify, then act once.
 - `_first_invalid_step` re-evaluates every done step's spec on every
   drive-loop iteration — O(done steps × iterations); fine at current
   scale, could be cached by (output hash, spec hash) later.
+
+
+## Desktop Relay v0.7.1
+
+The Windows desktop overlay (`dist\AI-Continuity.exe`) supports **9 AI applications** and **72 ordered source-destination pairs**: `DeepSeek`, `Gemini`, `ChatGPT`, `ChatGPT Web`, `Claude` (Windows MSIX, dynamically discovered), `Claude Web` (`https://claude.ai/`), `Antigravity`, `Devin`, and `Devin Web`. Features a **`44×44` px** collapsed green floating logo, expandable toolbar (`486×96`), 8-section Console (`Ctrl+Alt+C`), `Create AI Prompt` marker protocol, hybrid Windows OCR + Tesseract 5, `Send when ready`, metadata-only history, and global hotkeys (`Ctrl+Alt+Space`, `Ctrl+Alt+S`, `Ctrl+Alt+O`, `Ctrl+Alt+C`, `Esc`). The optional Chrome extension (`0.6.6`) now also includes `https://claude.ai/*`. See `desktop/README.md` and `HANDOFF.md` for details and rollback.

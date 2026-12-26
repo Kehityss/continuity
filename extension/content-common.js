@@ -2,16 +2,21 @@
 (function () {
   'use strict';
 
-  const SITE = window.AICONT_SITE; // 'devin' | 'deepseek' | 'gemini' | 'chatgpt'
-  const SITES = ['devin', 'deepseek', 'gemini', 'chatgpt'];
-  const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini', chatgpt: 'ChatGPT' };
+  const SITE = window.AICONT_SITE; // 'devin' | 'deepseek' | 'gemini' | 'chatgpt' | 'claude'
+  const SITES = ['devin', 'deepseek', 'gemini', 'chatgpt', 'claude'];
+  const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini', chatgpt: 'ChatGPT', claude: 'Claude' };
   const EXT_VERSION = chrome.runtime.getManifest().version;
+  // A slow ping can cause Chrome to inject an existing content script again.
+  // Keep exactly one handler per isolated document.
+  if (window.__aicontRelayVersion === EXT_VERSION) return;
+  window.__aicontRelayVersion = EXT_VERSION;
   const SEND_WAIT_MS = 2500;
   const STREAM_POLL_MS = 500;
   const STREAM_START_GRACE_MS = 400;
 
   let settings = { selectors: {}, overlay: {} };
   let overlayEl = null;
+  let dismissed = false;
   let statusEl = null;
   let btnEl = null;
   let bounceBtnEl = null;
@@ -95,7 +100,7 @@
   async function loadSettings() {
     const stored = await chrome.storage.local.get([
       'aicont_selectors',
-      'aicont_overlay',
+      'aicont_overlay', 'aicont_enabled',
       'aicont_pos',
       'last_target_site',
       'streaming_timeout_ms',
@@ -108,8 +113,9 @@
     }
     settings = {
       selectors,
+      enabled: stored.aicont_enabled !== false,
       overlay: Object.assign(
-        { devin: true, deepseek: true, gemini: true, chatgpt: true },
+        { devin: true, deepseek: true, gemini: true, chatgpt: true, claude: true },
         stored.aicont_overlay || {}
       ),
       pos: stored.aicont_pos || {},
@@ -240,86 +246,59 @@
   // ---------- extraction (source side) ----------
 
   function lastMessageRaw() {
+    // Compare the same verified final prose that would actually be sent.
+    return latestReply();
+  }
+
+  // Read only turn boundaries and clone the chosen answer. Never substitute
+  // the whole page or a broad CSS/AX guess after a confidence failure.
+  function latestReply() {
     const spec = settings.selectors[SITE] || {};
-    const el = queryLastSafe(spec.last_assistant_message);
-    return el ? el.textContent || '' : '';
+    if (queryAllSafe(document, spec.stop_generating).some(visibleEl)) return '';
+    const result = window.AIContExtractors?.[SITE]?.(document, spec);
+    return result?.ok ? result.text : '';
   }
 
-  // Uniform cleanup for every extraction path: strip zero-width chars,
-  // normalize newlines, collapse runs, cap at 500k chars.
-  const EXTRACT_CAP = 500000;
-  function cleanExtracted(text) {
-    return String(text || '')
-      .replace(/[\u200B-\u200D\uFEFF]/g, '')
-      .replace(/\r\n?/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
-      .slice(0, EXTRACT_CAP);
+  function selected() {
+    const el = document.activeElement;
+    if (el?.matches('input[type=password]') || overlayEl?.contains(el)) return '';
+    if (el?.matches('textarea,input') && el.selectionEnd > el.selectionStart)
+      return el.value.slice(el.selectionStart, el.selectionEnd);
+    const sel = window.getSelection();
+    return sel && !sel.isCollapsed && !overlayEl?.contains(sel.anchorNode) ? sel.toString() : '';
   }
 
-  let axWarned = false;
-  function warnAxFallback(res) {
-    if (axWarned || !statusEl) return;
-    axWarned = true;
-    const why = res && res.error === 'ax_ambiguous'
-      ? 'AX extraction uncertain'
-      : 'AX extraction unavailable';
-    setStatus(why + ' — used selector', 'error');
+  // Only a real copy gesture in this chat qualifies. No global clipboard read.
+  let copied = null;
+  document.addEventListener('copy', e => {
+    if (!e.isTrusted) return;
+    const text = selected();
+    copied = text.trim() ? {text, url:location.href, at:Date.now()} : null;
+  }, true);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) copied = null; });
+
+  function manualText() {
+    const text = selected();
+    if (text.trim()) return text;
+    if (copied?.url === location.href && Date.now() - copied.at <= 120000) return copied.text;
+    copied = null;
+    return '';
   }
 
-  // Extraction order (documented in README):
-  //   1. per-site extractor registry (extractors.js, DOMParser snapshot)
-  //   2. AX tree via chrome.debugger (opt-in: spec.use_ax_tree)
-  //   3. CSS selector (original path, last resort)
-  async function extractMessageInner() {
-    const spec = settings.selectors[SITE] || {};
-
-    // 1. Registry extractor — cheapest, curated per host.
-    try {
-      const ex = window.AIContExtractors && window.AIContExtractors[SITE];
-      if (ex) {
-        const snap = new DOMParser().parseFromString(
-          document.documentElement.outerHTML, 'text/html');
-        const r = ex(snap, spec);
-        if (r && r.ok && r.text) return cleanExtracted(r.text);
-      }
-    } catch (e) { /* fall through to AX/selector */ }
-
-    // 2. AX tree — opt-in; a debugger attach shows Chrome's banner.
-    if (spec.use_ax_tree) {
-      try {
-        const res = await chrome.runtime.sendMessage({
-          type: 'aicont-ax-extract',
-          spec: {
-            ax_message_roles: spec.ax_message_roles,
-            ax_ignore_roles: spec.ax_ignore_roles,
-            ax_ignore_names: spec.ax_ignore_names,
-            ax_container_hint: spec.ax_container_hint,
-            ax_min_chars: spec.ax_min_chars,
-          },
-        });
-        if (res && res.ok && res.text) return cleanExtracted(res.text);
-        warnAxFallback(res || { error: 'ax_unavailable' });
-      } catch (e) {
-        warnAxFallback({ error: 'ax_unavailable' });
+  async function extractMessage(manual = false) {
+    let text = manual && manualText();
+    if (!text) {
+      const url = location.href;
+      text = latestReply();
+      for (let i = 0; text && i < 2; i++) {
+        await sleep(250);
+        if (url !== location.href || latestReply() !== text) text = '';
       }
     }
-
-    // 3. CSS selector — the original path.
-    const el = queryLastSafe(spec.last_assistant_message);
-    if (!el) return '';
-
-    const clone = el.cloneNode(true);
-    for (const ns of spec.noise_selectors || []) {
-      for (const n of queryAllSafe(clone, ns)) n.remove();
+    if (/(?:-----BEGIN [^-\r\n]*PRIVATE KEY|(?:password|secret|token|api[_ -]?key)\s*[:=]\s*\S+|bearer\s+\S+|(?:sk-|ghp_|github_pat_|AIza|nvapi-)[\w-]{10,})/i.test(text)) {
+      copied = null;
+      text = '';
     }
-
-    const text = clone.textContent || '';
-    return text.trim() ? cleanExtracted(text) : '';
-  }
-
-  async function extractMessage() {
-    const text = await extractMessageInner();
     updateMeta(text);
     return text;
   }
@@ -416,6 +395,7 @@
   }
 
   function clearPastedInput(input) {
+    if (input.hasAttribute('data-slate-editor')) return;
     try {
       if (input.isContentEditable) {
         input.textContent = '';
@@ -426,30 +406,78 @@
     } catch (e) { /* ignore */ }
   }
 
-  async function pasteAndSend(text) {
-    const spec = settings.selectors[SITE] || {};
-
-    // (a) find the input box
-    const input = queryFirstSafe(spec.input_box);
-    if (!input) {
-      return { ok: false, errorCode: 'input_box_not_found', detail: String(spec.input_box) };
+  // Saved settings can contain legacy broad selectors. Never trust a match
+  // without confirming the element is the site's editable chat composer.
+  function chatInput(spec) {
+    const allowed = {
+      devin: '[data-slate-editor=true], [data-slot=composer] textarea, [data-slot=composer] [contenteditable=true], form .ProseMirror, textarea[placeholder*="message" i]',
+      deepseek: 'textarea.ds-scroll-area, textarea#chat-input, textarea[placeholder*="DeepSeek" i]',
+      gemini: '.ql-editor, rich-textarea [contenteditable=true]',
+      chatgpt: '#prompt-textarea, form .ProseMirror',
+      claude: 'fieldset div.ProseMirror[contenteditable=true], div[contenteditable=true].ProseMirror, [data-testid="chat-input"][contenteditable=true]',
+    }[SITE];
+    const editors = queryAllSafe(document, [allowed, ...toSelectorList(spec.input_box)]).filter(el =>
+      visibleEl(el) && el.matches(allowed) && !el.closest('[aria-disabled=true],[inert],[role=search],aside,nav') &&
+      !/search|command/i.test([el.placeholder, el.ariaLabel].join(' ')) &&
+      (el.isContentEditable || (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly)));
+    if (SITE === 'devin' && document.querySelector('[data-slate-editor=true]')) {
+      const slate = editors.filter(el => el.matches('[data-slate-editor=true]'));
+      return slate.length === 1 ? slate[0] : null;
     }
+    return editors.length === 1 ? editors[0] : null;
+  }
 
-    // (b) draft guard — never clobber an unsent draft
-    const draft = input.isContentEditable ? input.textContent : input.value;
-    if (norm(draft)) return { ok: false, errorCode: 'unsent_draft' };
+  function sendControl(input, spec) {
+    const allowed = {
+      devin: 'button[aria-label="Send" i],button[aria-label="Send message" i],[data-slot=send] button',
+      deepseek: '.ds-button--primary.ds-button--circle,button.ds-button--primary,[aria-label="Send" i],[aria-label="Send message" i]',
+      claude: 'button[aria-label="Send message" i],button[aria-label="Send Message" i],button[aria-label*="Send" i]',
+    }[SITE];
+    const buttons = queryAllSafe(document, [allowed, ...toSelectorList(spec.send_button)].filter(Boolean))
+      .map(normalizeClickable).filter(el => visibleEl(el) && (!allowed || el.matches(allowed)));
+    for (let parent = input.parentElement; parent; parent = parent.parentElement) {
+      const local = [...new Set(buttons.filter(el => parent.contains(el)))];
+      if (local.length) return local.length === 1 ? local[0] : null;
+    }
+    return null;
+  }
 
-    const lines = (v) => String(v).replace(/\r\n?/g, '\n');
-    const matches = () => {
-      if (!input.isConnected) return false;
-      const cur = input.isContentEditable ? input.textContent : input.value;
-      return input.isContentEditable ? norm(cur) === norm(text) : lines(cur) === lines(text);
-    };
+  function editorText(input) {
+    if (!input.isContentEditable) return input.value;
+    if (input.matches('[data-slate-editor=true]')) {
+      const copy = input.cloneNode(true);
+      copy.querySelectorAll('[data-slate-placeholder],[data-slate-zero-width]').forEach(n => n.remove());
+      const blocks = Array.from(copy.children).filter(n => n.matches('[data-slate-node=element]'));
+      if (blocks.length) return blocks.map(n => n.textContent).join('\n');
+      return copy.textContent;
+    }
+    return input.innerText;
+  }
+
+  let delivering = false;
+  async function pasteAndSend(text) {
+    if (delivering || !text.trim()) return {ok:false,errorCode:'send_button_disabled'};
+    delivering = true;
+    try { return await deliverOnce(text); }
+    finally { delivering = false; }
+  }
+
+  async function deliverOnce(text) {
+    const spec = settings.selectors[SITE] || {};
+    const url = location.href;
+    const busy = () => queryAllSafe(document, spec.stop_generating).some(visibleEl);
+    if (busy()) return { ok:false, errorCode:'send_button_disabled' };
+    const input = chatInput(spec);
+    if (!input) return { ok:false, errorCode:'input_box_not_found' };
+    if (editorText(input).trim()) return { ok:false, errorCode:'unsent_draft' };
+    const lines = v => String(v).replace(/\r\n?/g, '\n').replace(/\u00a0/g,' ');
+    const matches = () => input.isConnected && chatInput(spec) === input &&
+      lines(editorText(input)) === lines(text);
 
     // (c) focus and paste — exact sequence per site
     input.focus();
     let pasted = false;
-    if (SITE === 'chatgpt') {
+    if (SITE === 'chatgpt' || SITE === 'claude') {
       pasted = await pasteProseMirror(input, text);
     } else if (SITE === 'gemini') {
       pasted = await pasteQuill(input, text);
@@ -463,6 +491,15 @@
     } else { // devin
       if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
         setNativeValue(input, text);
+        pasted = true;
+      } else if (input.matches('[data-slate-editor=true]')) {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', text);
+        input.dispatchEvent(new ClipboardEvent('paste', {bubbles:true,cancelable:true,clipboardData:dt}));
+        await sleep(160);
+        // Slate owns its DOM. Never manufacture an apparent success by
+        // writing textContent directly into the rendered editor.
+        if (!matches()) return {ok:false,errorCode:'paste_changed'};
         pasted = true;
       } else {
         pasted = await pasteProseMirror(input, text);
@@ -489,16 +526,19 @@
 
     // (e) poll for an enabled send button
     const deadline = Date.now() + SEND_WAIT_MS;
-    let btn = normalizeClickable(queryFirstSafe(spec.send_button));
+    let btn = sendControl(input, spec);
     while (Date.now() < deadline) {
       if (btn && isEnabled(btn)) break;
       await sleep(50);
-      btn = normalizeClickable(queryFirstSafe(spec.send_button)) || btn;
+      btn = sendControl(input, spec);
     }
 
+    await sleep(120);
+    if (url !== location.href || busy() || !matches() || !connected() || sendControl(input, spec) !== btn)
+      return { ok:false, errorCode:'paste_changed' };
     // (f) no enabled button — ChatGPT may submit with Enter
     if (!btn || !isEnabled(btn)) {
-      if (SITE === 'chatgpt') {
+      if (SITE === 'chatgpt' || SITE === 'claude') {
         input.dispatchEvent(new KeyboardEvent('keydown', {
           key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true,
         }));
@@ -532,7 +572,7 @@
   //      consecutive 500ms polls, is non-empty, and differs from the
   //      pre-send baseline.
   // Timeout -> {ok:false, error:'streaming_timeout'}.
-  async function waitForStreamDone(baselineRaw) {
+  async function waitForStreamDone(baselineRaw, startUrl) {
     const spec = settings.selectors[SITE] || {};
     const timeout = settings.streamingTimeoutMs || 60000;
     const deadline = Date.now() + timeout;
@@ -546,6 +586,7 @@
       if (abortBounceWait) return { ok: false, error: 'auto-bounce stopped' };
       await sleep(STREAM_POLL_MS);
       if (abortBounceWait) return { ok: false, error: 'auto-bounce stopped' };
+      if (location.href !== startUrl) return { ok: false, errorCode: 'target_changed' };
       const stops = spec.stop_generating
         ? queryAllSafe(document, spec.stop_generating).filter(visibleEl)
         : [];
@@ -662,7 +703,7 @@
         : targets.length ? targets[0].site : '');
     if (wanted) selectEl.value = wanted;
     if (!targets.length) setStatus('Open another chat from the extension.');
-    else if (!prev && !bounceActive) setStatus('Shares only the latest reply.');
+    else if (!prev && !bounceActive) setStatus('Selection  \u00b7  Copy  \u00b7  Reply');
     updateControls();
   }
 
@@ -817,19 +858,28 @@
 
   function buildOverlay() {
     overlayEl = document.createElement('div');
+    // A previous extension reload can leave an inert bar in the page DOM.
+    for (const stale of document.querySelectorAll('#aicont-relay')) {
+      if (stale.querySelector('#aicont-send.aicont-btn')) stale.remove();
+    }
     overlayEl.id = 'aicont-relay';
 
     const top = document.createElement('div');
     top.className = 'aicont-top';
 
     const grip = document.createElement('div');
+    grip.id = 'aicont-grip';
     grip.className = 'aicont-grip';
-    grip.textContent = '⠿  AI Continuity';
+    grip.textContent = '\u283f';
     grip.title = 'Drag to move';
     const verEl = document.createElement('span');
     verEl.id = 'aicont-version';
     verEl.className = 'aicont-version';
     verEl.textContent = 'v' + EXT_VERSION;
+    const source = document.createElement('span');
+    source.className = 'aicont-source';
+    source.textContent = LABEL[SITE];
+    source.title = 'Current chat';
 
     const minimize = document.createElement('button');
     minimize.textContent = '−';
@@ -837,6 +887,7 @@
     minimize.title = 'Minimize';
     minimize.onclick = () => {
       const mini = overlayEl.classList.toggle('aicont-mini');
+      if(mini) top.insertBefore(minimize,hide); else mid.prepend(minimize);
       minimize.textContent = mini ? '+' : '−';
       minimize.title = mini ? 'Expand' : 'Minimize';
     };
@@ -844,7 +895,7 @@
     const hide = document.createElement('button');
     hide.className = 'aicont-hide';
     hide.textContent = '×';
-    hide.title = 'Hide shortcut. Restore it in Settings.';
+    hide.title = 'Hide on this tab until reload';
 
     const mid = document.createElement('div');
     mid.className = 'aicont-mid';
@@ -892,11 +943,23 @@
       }
     });
 
-    mid.appendChild(selectEl);
-    mid.appendChild(btnEl);
-    mid.appendChild(bounceBtnEl);
-    mid.appendChild(copyBtn);
-    mid.appendChild(checkBtn);
+    const more = document.createElement('button');
+    more.className = 'aicont-more';
+    more.textContent = '\u2022\u2022\u2022';
+    more.title = 'History and tools';
+    more.setAttribute('aria-expanded','false');
+    const details = document.createElement('div');
+    details.className = 'aicont-details';
+    details.hidden = true;
+    more.onclick = () => {
+      details.hidden = !details.hidden;
+      more.setAttribute('aria-expanded',String(!details.hidden));
+      if (!details.hidden) {
+        const bounds = overlayEl.getBoundingClientRect();
+        if (bounds.bottom > innerHeight && overlayEl.style.top)
+          overlayEl.style.top = Math.max(0,innerHeight - bounds.height - 8) + 'px';
+      }
+    };
 
     metaEl = document.createElement('span');
     metaEl.id = 'aicont-meta';
@@ -920,20 +983,25 @@
     historyListEl.className = 'aicont-history-list';
     historySection.append(histTitle, historyListEl);
 
-    top.appendChild(grip);
-    top.appendChild(verEl);
-    top.appendChild(minimize);
-    top.appendChild(hide);
-    overlayEl.appendChild(top);
-    overlayEl.appendChild(mid);
-    overlayEl.appendChild(metaEl);
-    overlayEl.appendChild(statusEl);
-    overlayEl.appendChild(selftestEl);
-    overlayEl.appendChild(historySection);
+    top.append(grip,source,btnEl,selectEl,hide);
+    mid.append(minimize,bounceBtnEl,statusEl,copyBtn,more);
+    details.append(checkBtn,verEl,metaEl,selftestEl,historySection);
+    overlayEl.append(top,mid,details);
     document.documentElement.appendChild(overlayEl);
     overlayEl.dataset.theme = pageIsDark() ? 'dark' : 'light';
     void renderHistory();
 
+    // A panel can grow when the status changes or the browser zooms.
+    const panelBounds = overlayEl;
+    const contain = () => {
+      if (overlayEl !== panelBounds || !panelBounds.isConnected || !panelBounds.style.left) return;
+      panelBounds.style.left = Math.max(0, Math.min(parseFloat(panelBounds.style.left), innerWidth-panelBounds.offsetWidth))+'px';
+      panelBounds.style.top = Math.max(0, Math.min(parseFloat(panelBounds.style.top), innerHeight-panelBounds.offsetHeight))+'px';
+    };
+    const boundsObserver = new ResizeObserver(contain);
+    boundsObserver.observe(panelBounds);
+    boundsObserver.observe(document.documentElement);
+    panelBounds.cleanupBounds = () => boundsObserver.disconnect();
     // Restore saved position.
     const pos = settings.pos[SITE];
     if (pos) {
@@ -973,18 +1041,19 @@
     });
 
     hide.addEventListener('click', () => {
-      settings.overlay[SITE] = false;
+      dismissed = true;
       ensureOverlay();
-      void savePreference('aicont_overlay', false, true);
     });
 
+    btnEl.addEventListener('mousedown', e => e.preventDefault());
     btnEl.addEventListener('click', onSendClick);
     bounceBtnEl.addEventListener('click', onBounceClick);
   }
 
   function ensureOverlay() {
-    if (!settings.overlay[SITE]) {
+    if (dismissed || !settings.enabled || !settings.overlay[SITE]) {
       if (overlayEl) {
+        overlayEl.cleanupBounds?.();
         overlayEl.remove();
         overlayEl = null;
         btnEl = null;
@@ -997,6 +1066,7 @@
       }
       return;
     }
+    if (overlayEl && !overlayEl.isConnected) {overlayEl.cleanupBounds?.(); overlayEl = null;}
     if (!overlayEl && document.documentElement) {
       buildOverlay();
       refreshTargets();
@@ -1006,6 +1076,8 @@
   // ---------- single-press flow ----------
 
   const ERROR_TEXT = {
+    delivery_unconfirmed: 'Check the destination chat before sending again.',
+    target_changed: 'The destination changed. Nothing sent.',
     receiving_end_missing: 'Target tab has no content script. Click Check this tab or reload the target tab.',
     content_script_injection_failed: 'Could not inject into target tab. Reload the target tab and retry.',
     content_script_outdated: 'Target tab is running an older content script. Reload it once.',
@@ -1017,13 +1089,12 @@
     send_button_disabled: 'Target send button is disabled. Clear any draft or wait for the reply to finish.',
     send_button_not_found: 'Send button not found on target. Click Check this tab.',
     unsent_draft: 'Target chat has an unsent draft. Clear it first.',
-    empty_message: 'No assistant reply found in this tab.',
+    empty_message: 'Wait for a finished reply or select text.',
     paste_failed: 'Paste did not land in target input. Click Check this tab.',
     streaming_timeout: 'Target reply did not finish in time.',
     extractor_empty: 'Could not confidently extract the last assistant reply.',
     // Internal codes kept for the in-page flows.
     paste_changed: 'The pasted text changed. Nothing sent.',
-    target_changed: 'The other tab changed. Refresh the preview first.',
     disconnected: 'Extension updated. Refresh this tab to reconnect.',
   };
 
@@ -1056,6 +1127,7 @@
     updateControls();
     setStatus('Sending to ' + LABEL[target] + '…');
     try {
+      copied = null;
       const res = await chrome.runtime.sendMessage({type:'aicont-relay', site:SITE, target, text, targetTabId});
       if (!res?.ok) {
         const e = new Error(res?.errorCode || res?.error || 'relay_failed');
@@ -1076,16 +1148,22 @@
     }
   }
 
+  let reading = false;
   async function onSendClick() {
+    if (reading || sending) return;
     if (!btnEl || btnEl.disabled || bounceActive) return;
     const target = currentTarget();
     if (!target) {
       setStatus('no target tab open', 'error');
       return;
     }
-    const text = await extractMessage();
-    if (!text) return setStatus('empty_message', 'error');
-    await sendReply(target, text);
+    reading = true;
+    try {
+      const text = await extractMessage(true);
+      if (!text) return setStatus('empty_message', 'error');
+      if (target !== currentTarget()) return setStatus('Target changed. Nothing sent.', 'error');
+      await sendReply(target, text);
+    } finally { reading = false; }
   }
 
   // ---------- auto-bounce ----------
@@ -1145,6 +1223,7 @@
 
   async function handleBounceLeg(msg, sendResponse) {
     const baseline = lastMessageRaw(); // pre-send message text
+    const startUrl = location.href;
     const res = await pasteAndSend(msg.text || '');
     if (!res.ok) { sendResponse(res); return; }
     const meta = msg.meta || {};
@@ -1152,10 +1231,12 @@
         type: 'aicont-bounce-progress',
         line: `Round ${meta.round}/${meta.rounds} — waiting for ${LABEL[SITE]} response…`,
     });
-    const w = await waitForStreamDone(baseline);
+    const w = await waitForStreamDone(baseline, startUrl);
     if (!w.ok) { sendResponse(w); return; }
     const out = await extractMessage();
-    if (!out) { sendResponse({ ok: false, error: 'empty_message' }); return; }
+    if (!out || norm(out) === norm(baseline) || startUrl !== location.href) {
+      sendResponse({ok:false,error:'Reply changed or could not be verified.'}); return;
+    }
     sendResponse({ ok: true, text: out });
   }
 
@@ -1163,14 +1244,19 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return;
+    if ((msg.type === 'aicont-paste' || msg.type === 'aicont-bounce-leg') &&
+        (msg.expectedSite !== SITE || msg.expectedUrl !== location.href)) {
+      sendResponse({ok:false, errorCode:'target_changed'});
+      return false;
+    }
     if (msg.type === 'aicont-ping') {
       sendResponse({ ok: true, site: SITE, version: EXT_VERSION });
       return false;
     }
     if (msg.type === 'aicont-preview') {
-      extractMessage()
+      extractMessage(true)
         .then((text) => {
-          preview = {text, revision:crypto.randomUUID()};
+          preview = {text, url:location.href, revision:crypto.randomUUID()};
           sendResponse({preview:text, revision:preview.revision});
         })
         .catch(() => sendResponse({preview:'', revision:null}));
@@ -1178,8 +1264,8 @@
     }
     if (msg.type === 'aicont-share') {
       (async () => {
-        const current = await extractMessage();
-        if (!preview || preview.revision !== msg.revision || preview.text !== current) {
+        const current = await extractMessage(true);
+        if (!preview || preview.url !== location.href || preview.revision !== msg.revision || preview.text !== current) {
           sendResponse({ok:false, message:'The reply changed. Refresh the preview first.'});
           return;
         }
@@ -1253,11 +1339,20 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area && area !== 'local') return;
     if (changes.aicont_history) void renderHistory();
-    if (!changes || changes.aicont_selectors || changes.aicont_overlay || changes.streaming_timeout_ms) {
+    if (changes.aicont_enabled || changes.aicont_overlay) dismissed = false;
+    if (!changes || changes.aicont_enabled || changes.aicont_selectors || changes.aicont_overlay || changes.streaming_timeout_ms) {
       void syncOverlay();
     }
   });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && connected() && overlayEl && !bounceActive && !sending) {
+      overlayEl.dataset.theme = pageIsDark() ? 'dark' : 'light';
+      refreshTargets();
+    }
+  });
+  window.addEventListener('pageshow', () => { if (connected()) ensureOverlay(); });
   window.addEventListener('focus', () => {
+    if (overlayEl) overlayEl.dataset.theme = pageIsDark() ? 'dark' : 'light';
     if (overlayEl && !bounceActive && !sending) refreshTargets();
   });
 })();

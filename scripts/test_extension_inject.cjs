@@ -11,7 +11,7 @@ const src = fs.readFileSync(path.join(dir, 'background.js'), 'utf8');
 
 function makeChrome(opts = {}) {
   const calls = { sendMessage: [], executeScript: [], insertCSS: [] };
-  let injected = false;
+  let injected = Boolean(opts.ready);
   let pingCount = 0;
   let relayCount = 0;
 
@@ -40,7 +40,7 @@ function makeChrome(opts = {}) {
         if (pats.some((p) => u.startsWith(p.replace('*', '')))) return [targetTab];
         return [];
       },
-      get: async (id) => (id === targetTab.id ? { ...targetTab } : { ...sourceTab, id }),
+      get: async (id) => (id === targetTab.id ? { ...targetTab, url:opts.moved ? targetTab.url+"/other" : targetTab.url } : { ...sourceTab, id }),
       sendMessage: async (tabId, msg) => {
         calls.sendMessage.push({ tabId, type: msg && msg.type });
         if (msg && msg.type === 'aicont-ping') {
@@ -53,6 +53,7 @@ function makeChrome(opts = {}) {
         }
         // relay/bounce-leg payloads
         relayCount += 1;
+        if (opts.lostAck && msg.type==='aicont-paste') throw new Error('Message port closed.');
         if (relayCount === 1 && !injected) {
           // first real send before injection also fails
           if (!opts.failFirstSend) {
@@ -119,7 +120,7 @@ async function runRelay(opts) {
 }
 
 (async () => {
-  // Case 1: first sendMessage rejects -> ensureContentScript injects -> retry resolves.
+  // Repair a missing receiver before attempting the actual submission.
   {
     const { response, calls } = await runRelay({});
     assert.equal(response.ok, true, 'relay ok after injection: ' + JSON.stringify(response));
@@ -130,7 +131,8 @@ async function runRelay(opts) {
     assert.equal(calls.insertCSS.length, 1, 'insertCSS called');
     const pings = calls.sendMessage.filter((c) => c.type === 'aicont-ping');
     assert.ok(pings.length >= 2, 'ping before and after injection');
-    console.log('PASS injection retry: sendMessage reject -> executeScript -> ok');
+    assert.equal(calls.sendMessage.filter(m=>m.type==='aicont-paste').length,1);
+    console.log('PASS missing receiver repaired before sending once');
   }
 
   // Case 2: executeScript throws -> content_script_injection_failed with detail.
@@ -142,5 +144,16 @@ async function runRelay(opts) {
     console.log('PASS injection failure: ' + response.errorCode + ' (' + response.detail + ')');
   }
 
-  console.log('test_extension_inject: all checks passed');
+  {
+    const {response,calls}=await runRelay({ready:true,lostAck:true});
+    assert.equal(response.errorCode,'delivery_unconfirmed');
+    assert.equal(calls.sendMessage.filter(m=>m.type==='aicont-paste').length,1);
+    assert.equal(calls.executeScript.length,0);
+  }
+  {
+    const {response,calls}=await runRelay({ready:true,moved:true});
+    assert.equal(response.errorCode,'target_changed');
+    assert.equal(calls.sendMessage.filter(m=>m.type==='aicont-paste').length,0);
+  }
+  console.log('PASS lost acknowledgement and changed chat guards');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

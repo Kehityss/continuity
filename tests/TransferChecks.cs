@@ -39,9 +39,36 @@ internal static class TransferChecks {
     }
     public static void Main(){
         Bridge.Test();
+        const string tip="\ufeff\nTip: Hide or show the sidebar (\nCtrl\nB\n)";
+        Assert(Bridge.CleanEditor(tip,"Devin")=="","Devin placeholder");
+        Assert(Bridge.CleanEditor("\n","ChatGPT")=="" && Bridge.CleanEditor("\r\n","ChatGPT")=="","ChatGPT empty paragraph");
+        Assert(Bridge.CleanEditor("draft\n","ChatGPT")=="draft\n","ChatGPT real draft preserved");
+        Assert(Bridge.CleanEditor("\n\n","ChatGPT")=="\n\n","ChatGPT extra blank lines preserved");
+        Assert(Bridge.CleanEditor("\n","Devin Web")=="","Devin Web placeholder still empty");
+        Assert(Bridge.CleanEditor("\n","Antigravity")=="\n","ChatGPT fix limited to desktop composer");
+        Assert(Bridge.CleanEditor("real draft","Devin")=="real draft","draft retained");
+        Assert(Bridge.CleanEditor(@"\","Devin")==@"\","literal slash retained");
+        Assert(Bridge.Explanation(tip)=="","tip rejected");
+        Assert(Bridge.Explanation("Fixed the issue.\n~~~diff\nnoise\n~~~\nTests passed.")=="Fixed the issue.\nTests passed.","skip diff");
+        Assert(Bridge.Explanation("Thinking...\nwork in progress")=="","unfinished");
+        Assert(Bridge.CopyIndex("Antigravity",new[]{"Copy","Good response","Copy"})<0,"newer prompt");
+        Assert(Bridge.CopyIndex("Antigravity",new[]{"Copy","Good response"})==0,"Antigravity feedback");
+        Assert(Bridge.CopyIndex("Antigravity",new[]{"More actions","Copy","Copy","Good response","Bad response"})==2,"Antigravity current feedback row");
+        Assert(Bridge.CopyIndex("Antigravity",new[]{"Copy","Good response","Bad response","Copy","Copy","Good response","Bad response"})==4,"latest Antigravity response");
+        Assert(Bridge.CopyIndex("Antigravity",new[]{"Copy","Good response","Bad response","Copy"})<0,"later Antigravity prompt");
+        Assert(Bridge.CopyIndex("Antigravity",new[]{"Copy","Good response","Bad response","Stop"})<0,"Antigravity still generating");
+        Assert(Bridge.CopyIndex("Gemini",new[]{"Good response","Copy","Copy prompt"})<0,"new Gemini prompt");
+        Assert(Bridge.CopyIndex("ChatGPT",new[]{"Copy","Read aloud"})==0,"ChatGPT response");
+        Assert(Bridge.CopyIndex("ChatGPT Web",new[]{"Copy","Read aloud"})==0,"ChatGPT Web response");
+        Assert(Bridge.Web("ChatGPT Web") && !Bridge.Web("ChatGPT"),"ChatGPT Web vs desktop");
+        Assert(Bridge.ChatKey("ChatGPT Web","chatgpt.com/c/abc")=="ChatGPT Web|chatgpt.com/c/abc","ChatGPT Web chat key");
+        Assert(Bridge.ChatKey("ChatGPT Web","chat.openai.com/c/abc")=="ChatGPT Web|chat.openai.com/c/abc","OpenAI Web chat key");
+        Assert(Bridge.ChatKey("ChatGPT Web","chatgpt.com.example.org/c/abc")==null,"reject spoofed ChatGPT host");
+        Assert(Bridge.CopyIndex("Devin",new[]{"Copy","Good response"})<0,"no unscoped Devin copy");
+        Assert(Bridge.CopyIndex("Devin Web",new[]{"Copy response"})==0,"Devin web action");
         Assert(Source("Auto","selected","copied","draft")=="selected","selection priority");
         Assert(Source("Auto",null,"copied","draft")=="copied","copy priority");
-        Assert(Source("Auto",null,null,"draft")=="draft","draft priority");
+        Assert(Source("Auto",null,null,"draft")=="answer","Auto skips placeholder and draft");
         Assert(Source("Auto",null,null,null)=="answer","reply fallback");
         Assert(Source("Clipboard","selection","copy","draft")=="copy","clipboard override");
         Assert(Source("Reply","selected","copy","draft")=="answer","explicit reply");
@@ -52,6 +79,32 @@ internal static class TransferChecks {
         Assert(blocked,"missing selection fails closed");
         var state=new RecentCopy();
         IntPtr source=(IntPtr)42;
+        var visible=new OverlayVisibility();
+        Assert(!visible.ShouldShow(source,null),"hidden outside chat apps");
+        Assert(visible.ShouldShow(source,"Devin"),"auto on in Devin");
+        visible.CloseVisit(source,"Devin");
+        Assert(!visible.ShouldShow(source,"Devin"),"close hides current visit");
+        Assert(visible.ShouldShow(source,"Gemini"),"switch opens other chat");
+        Assert(!visible.ShouldShow(source,"Devin"),"returning to closed chat keeps it hidden");
+        visible.Toggle();
+        Assert(!visible.ShouldShow(source,"ChatGPT"),"manual off overrides automatic detection");
+        visible.Toggle();
+        Assert(visible.ShouldShow(source,"ChatGPT"),"manual enable resumes detection");
+        visible.CloseVisit(source,"Gemini");
+        visible.Enable();
+        Assert(visible.ShouldShow(source,"Gemini"),"Enable clears dismissed visit");
+        visible.Disable();
+        Assert(!visible.ShouldShow(source,"Gemini"),"Disable hides overlay");
+        var firstChat=Bridge.ChatKey("Gemini","gemini.google.com/app/one");
+        var secondChat=Bridge.ChatKey("Gemini","gemini.google.com/app/two");
+        Assert(firstChat!=null && secondChat!=null && firstChat!=secondChat,"same site separate conversations");
+        Assert(Bridge.ChatKey("Gemini","gemini.google.com.example.org/app")==null,"reject unrelated address");
+        state.Forget(10);
+        state.Observe(11,source,firstChat,true,100);
+        Assert(state.Ready(11,source,firstChat,110),"copy in current conversation");
+        state.Observe(11,source,secondChat,true,120);
+        Assert(!state.Ready(11,source,secondChat,121),"same site clipboard cannot follow a different conversation");
+        Assert(!state.Ready(11,source,firstChat,122),"switching back does not revive old copy");
         state.Forget(1);
         state.Observe(1,source,"ChatGPT",true,0);
         Assert(!state.Ready(1,source,"ChatGPT",0),"preexisting clipboard");
@@ -135,6 +188,13 @@ internal static class TransferChecks {
         Assert(res.Ok && res.Text==longText,"final answer picked over chrome");
         Assert(res.Filtered.Count>=2,"intermediate blocks filtered");
 
+        res=SmartExtract.Pick("DeepSeek",new List<ReplyCandidate>{
+            candK("R","ds-message","ds-message","The filter excludes thinking/tool panels from the final text.")},rules);
+        Assert(res.Ok,"ordinary final sentence mentioning thinking is allowed");
+        res=SmartExtract.Pick("DeepSeek",new List<ReplyCandidate>{
+            candK("R","ds-message","ds-message","Thinking... still constructing the answer.")},rules);
+        Assert(!res.Ok,"literal pending indicator remains blocked");
+        Assert(Bridge.Explanation("\ufffc\nFixed the issue and tested the change.\n\ufffc")=="Fixed the issue and tested the change.","remove accessibility object markers");
         // confidence failures
         res=SmartExtract.Pick("DeepSeek",new List<ReplyCandidate>{
             candK("R","ds-message","ds-message","Let me think step by step "+longText)},rules);
@@ -259,6 +319,253 @@ internal static class TransferChecks {
         Assert(def.CdpPorts!=null && def.CdpPorts.ContainsKey("ChatGPT") &&
             def.CdpPorts["ChatGPT"]==9229,"missing rules -> cdp port defaults");
         Assert(def.StablePolls>=1 && def.PollMs>=100,"completion defaults present");
+
+        // ---- Universal relay regression checks ----
+        Assert(Bridge.CopyIndex("ChatGPT",new[]{"Copy","Feedback","Read aloud","More actions"})==0,"ChatGPT Copy with trailing actions");
+        Assert(Bridge.CopyIndex("ChatGPT",new[]{"Copied","Read aloud","More actions"})==0,"ChatGPT Copied state right after click");
+        Assert(Bridge.CopyIndex("ChatGPT",new[]{"Copy","Read aloud","Edit message"})<0,"ChatGPT newer prompt rejected");
+        Assert(Bridge.Explanation("Go to file\nShow all commands\nFind in files\nAsk Devin\nReview captured text\nFixed the real root cause cleanly.")=="Fixed the real root cause cleanly.","chrome labels stripped from Explanation");
+        bool sawP2; int rem2;
+        Assert(OcrValidator.FilterChrome("Go to file\nReview captured text\nClean explanation text here.",out sawP2,out rem2)=="Clean explanation text here." && !sawP2 && rem2==2,"ocr filters Review captured text");
+        int selfPid=System.Diagnostics.Process.GetCurrentProcess().Id;
+        Assert(Bridge.BelongsToApp(selfPid,selfPid),"BelongsToApp accepts self PID");
+        Assert(!Bridge.BelongsToApp(999999,selfPid),"BelongsToApp rejects foreign PID");
+        int pairCount=0;
+        foreach(var sx in Bridge.Names) foreach(var sy in Bridge.Names.Where(n=>n!=sx)) {
+            var p=new Pair{Left=sx,Right=sy}; p.Follow(sy);
+            Assert(p.Left==sy && p.Right==sx,"pair reverse "+sx+"->"+sy);
+            pairCount++;
+        }
+        Assert(pairCount==72,"all 72 ordered pairs verified");
+
+        // ---- v0.7.0 Prompt Protocol, Marker Parser & Hover Gesture checks ----
+        string genPrompt=PromptProtocol.Build("Universal","Devin","", "AICONT-TEST01");
+        Assert(PromptProtocol.IsSetupPromptText(genPrompt),"generated prompt identified as setup prompt");
+        var mpSetup=PromptProtocol.Extract(genPrompt);
+        Assert(mpSetup.IsSetupPrompt && !mpSetup.Ok,"setup prompt never extracted as AI result");
+
+        string validMarked="Here is extra intro.\nAICONTINUITY RESULT START\nSTATUS\nCompleted\n\nSUMMARY\nFixed marker extraction cleanly.\n\nNEXT ACTION\nDeploy v0.7.0.\nAICONTINUITY RESULT END\nDone.";
+        var mpOk=PromptProtocol.Extract(validMarked,false);
+        Assert(mpOk.FoundMarkers && mpOk.Ok && !mpOk.Extracted.Contains("AICONTINUITY RESULT START") && mpOk.Extracted.Contains("Fixed marker extraction cleanly."),"valid marker extraction strips markers");
+        var mpKeep=PromptProtocol.Extract(validMarked,true);
+        Assert(mpKeep.Ok && mpKeep.Extracted.StartsWith("AICONTINUITY RESULT START"),"preserve markers option keeps markers");
+
+        Assert(!PromptProtocol.Extract("AICONTINUITY RESULT START\npartial unfinished").Ok,"missing end marker rejected");
+        Assert(!PromptProtocol.Extract("tail only\nAICONTINUITY RESULT END").Ok,"missing start marker rejected");
+        Assert(!PromptProtocol.Extract("AICONTINUITY RESULT START\na\nAICONTINUITY RESULT END\nAICONTINUITY RESULT START\nb\nAICONTINUITY RESULT END").Ok,"multiple marker pairs rejected");
+        var mpQuoted=PromptProtocol.Extract("Example:\n> AICONTINUITY RESULT START\n> sample\n> AICONTINUITY RESULT END");
+        Assert(!mpQuoted.FoundMarkers && !mpQuoted.Ok,"quoted marker example ignored");
+        var mpFenced=PromptProtocol.Extract("```\nAICONTINUITY RESULT START\nfake\nAICONTINUITY RESULT END\n```");
+        Assert(!mpFenced.FoundMarkers,"fenced code marker ignored");
+        var mpDamaged=PromptProtocol.Extract("A1CONTINUITY RESULT START\ntext\nAICONTINUITY RESULT END");
+        Assert(mpDamaged.Uncertain && !mpDamaged.Ok,"OCR-damaged marker flagged uncertain");
+
+        // Hover widgetGesture port: <4px click, >=4px drag suppresses click
+        var wg=new WidgetGesture();
+        System.Drawing.Point movedOrigin;
+        wg.Down(new System.Drawing.Point(100,100),new System.Drawing.Point(80,80));
+        Assert(!wg.Move(new System.Drawing.Point(102,101),out movedOrigin),"small jitter does not drag");
+        Assert(wg.Up(),"stationary press is click");
+        wg.Down(new System.Drawing.Point(100,100),new System.Drawing.Point(80,80));
+        Assert(wg.Move(new System.Drawing.Point(110,100),out movedOrigin) && movedOrigin.X==90,"drag >=4px moves widget");
+        Assert(!wg.Up(),"drag release suppresses click");
+
+        // Anchoring stays inside working area on both edges
+        var wa=new System.Drawing.Rectangle(0,0,1280,720);
+        var tb=HoverLayout.AnchorToolbar(new System.Drawing.Rectangle(1220,100,48,48),new System.Drawing.Size(486,96),wa);
+        Assert(wa.Contains(new System.Drawing.Rectangle(tb,new System.Drawing.Size(486,96))),"toolbar expands left inside right edge");
+        var cn=HoverLayout.AnchorConsole(new System.Drawing.Rectangle(1220,660,48,48),new System.Drawing.Size(560,620),wa);
+        Assert(wa.Contains(new System.Drawing.Rectangle(cn,new System.Drawing.Size(560,620))),"console flips above bottom edge");
+
+        // ---- Hybrid OCR & Scroll-Stitch checks (synthetic in-memory bitmaps) ----
+        // 1. Preprocessor: dark detection, light detection, adaptive scale, maxDim clamp, min padding
+        using(var darkBmp=new System.Drawing.Bitmap(200,80)){
+            using(var g=System.Drawing.Graphics.FromImage(darkBmp)) g.Clear(System.Drawing.Color.FromArgb(18,22,30));
+            Assert(OcrPreprocessor.IsDarkBackground(darkBmp),"dark background detected");
+            using(var prep=OcrPreprocessor.PrepareForTesseract(darkBmp,1.5,10000)){
+                Assert(prep.Width==300 && prep.Height==120,"tesseract 1.5x upscale");
+                var px=prep.GetPixel(10,10);
+                Assert(px.R>200 && px.G>200 && px.B>200,"dark background inverted to light");
+            }
+        }
+        using(var lightBmp=new System.Drawing.Bitmap(200,80)){
+            using(var g=System.Drawing.Graphics.FromImage(lightBmp)) g.Clear(System.Drawing.Color.White);
+            Assert(!OcrPreprocessor.IsDarkBackground(lightBmp),"light background detected");
+            using(var prep=OcrPreprocessor.PrepareForWindowsOcr(lightBmp,1.5,10000)){
+                Assert(prep.Width==300 && prep.Height==120,"win ocr 1.5x upscale");
+            }
+        }
+        using(var tinyBmp=new System.Drawing.Bitmap(24,18)){
+            using(var g=System.Drawing.Graphics.FromImage(tinyBmp)) g.Clear(System.Drawing.Color.White);
+            using(var prep=OcrPreprocessor.PrepareForWindowsOcr(tinyBmp,1.5,10000)){
+                Assert(prep.Width>=OcrPreprocessor.MinimumDimension && prep.Height>=OcrPreprocessor.MinimumDimension,"tiny crop padded");
+            }
+        }
+        Assert(OcrPreprocessor.ChooseScale(new System.Drawing.Size(8000,2000),1.5,10000)<=1.0,"maxDim clamps scale");
+
+        // 2. Chrome / tip / pending marker filtering
+        bool sawPend; int rem;
+        string filtered=OcrValidator.FilterChrome(
+            "Tip: Hide or show the sidebar (Ctrl B)\nFixed the reply extraction bug safely.\nDevin is awaiting instructions\nGood response",
+            out sawPend,out rem);
+        Assert(!sawPend && rem==3 && filtered=="Fixed the reply extraction bug safely.","ocr strips sidebar tip and chrome");
+        string pendText=OcrValidator.FilterChrome("Thinking...\nworking on edits",out sawPend,out rem);
+        Assert(sawPend && pendText=="","ocr blocks pending thinking");
+
+        // Strict background-only call with missing target must never start a browser, write clipboard or type into the active app.
+        var noTarget=Bridge.Deliver("Devin","Public sample message",msg=>{},null,System.Threading.CancellationToken.None,true,IntPtr.Zero,false).GetAwaiter().GetResult();
+        Assert(noTarget=="Open a Devin chat","local Devin has no foreground or browser fallback when disabled");
+        bool blockedDevin=false;
+        try{Bridge.Deliver("Devin","password=example",msg=>{},null,System.Threading.CancellationToken.None).GetAwaiter().GetResult();}
+        catch(Exception ex){blockedDevin=ex.Message.StartsWith("Possible credential");}
+        Assert(blockedDevin,"background route checks secrets first");
+        string localDraft="";
+        int clicks=0;
+        var submitted=Transfer.Submit("Devin","first line\nsecond line",()=>true,()=>localDraft,
+            ()=>localDraft="first line\r\nsecond line",()=>{clicks++;localDraft="";},ms=>Task.FromResult(0),msg=>{}).GetAwaiter().GetResult();
+        Assert(clicks==1 && submitted=="Submitted in Devin.","single background button invocation after readback");
+
+        // 3. Validator: never invents WinOCR confidence; flags code, secrets, empty, symbol noise
+        var winOnly=new OcrOutput{Engine=OcrEngineKind.WindowsOcr,Text="Implemented the Hybrid OCR pipeline and verified all tests cleanly."};
+        var vrWin=OcrValidator.Evaluate("Devin",winOnly,null,ExtractionRules.Default);
+        Assert(vrWin.Ok && !vrWin.AvgWordConfidence.HasValue && vrWin.CanSend,"clean OCR goes straight to send");
+        var noise=OcrValidator.FilterChrome("Go to file\nShow all commands\nFind in files\nAsk Devin\nFixed the overlay.",out sawPend,out rem);
+        Assert(noise=="Fixed the overlay." && rem==4,"Devin sidebar excluded");
+        var mixed=new OcrOutput{Text="Review captured text (820 chars)\nAn older reply was mixed into this capture."};
+        Assert(!OcrValidator.Evaluate("Devin",mixed,null,ExtractionRules.Default).CanSend,"reject review window contamination");
+        var rect=new System.Drawing.Rectangle(100,100,200,100);
+        Assert(Bridge.OcrBoundsSafe(rect,rect,System.Drawing.Rectangle.Empty),"whole visible reply");
+        Assert(!Bridge.OcrBoundsSafe(rect,rect,rect),"no overlay crop");
+        Assert(!Bridge.OcrBoundsSafe(rect,new System.Drawing.Rectangle(110,100,190,100),System.Drawing.Rectangle.Empty),"no clipped reply");
+
+        var codeOut=new OcrOutput{Engine=OcrEngineKind.WindowsOcr,Text="def sum_items(xs):\n    return sum(xs)\nclass Runner:\n    pass"};
+        var vrCode=OcrValidator.Evaluate("Devin",codeOut,null,ExtractionRules.Default);
+        Assert(!vrCode.CanSend && vrCode.CodeLike && vrCode.NeedsTesseract,"code-like triggers review and tesseract");
+
+        var emptyOut=new OcrOutput{Engine=OcrEngineKind.WindowsOcr,Text=""};
+        Assert(!OcrValidator.Evaluate("Devin",emptyOut,null,ExtractionRules.Default).Ok,"empty ocr fails closed");
+
+        var noiseOut=new OcrOutput{Engine=OcrEngineKind.WindowsOcr,Text="### !!! @@@\n$$$ %%% ^^^\n*** &&& ~~~"};
+        Assert(!OcrValidator.Evaluate("Devin",noiseOut,null,ExtractionRules.Default).Ok,"symbol noise rejected");
+
+        // 4. TSV parser (word positions + real confidence)
+        string sampleTsv="level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"+
+            "5\t1\t1\t1\t1\t1\t10\t20\t40\t16\t96.5\tHello\n"+
+            "5\t1\t1\t1\t1\t2\t55\t20\t42\t16\t92.0\tworld\n"+
+            "5\t1\t1\t1\t2\t1\t10\t44\t50\t16\t45.0\tcheck\n";
+        var parsed=TesseractAdapter.ParseTsv(sampleTsv,12);
+        Assert(parsed.Ok && parsed.Text=="Hello world\ncheck","tesseract tsv line reconstruction");
+        Assert(parsed.Words.Count==3 && parsed.LowConfidenceCount(70.0)==1,"tesseract tsv word confidence parsed");
+
+        // 5. Token agreement & disagreement check
+        Assert(OcrValidator.TokenAgreement("Fixed the overlay bug","Fixed the overlay bug")==1.0,"identical token agreement");
+        Assert(OcrValidator.TokenAgreement("alpha beta gamma","delta epsilon zeta")==0.0,"disjoint token agreement");
+
+        // 6. ReplyRegion geometry excludes sidebar, composer, and overlay bar
+        var computed=ReplyRegion.ComputeRegion(
+            new System.Drawing.Rectangle(0,0,1280,720),
+            System.Drawing.Rectangle.Empty,
+            new System.Drawing.Rectangle(260,600,760,80),
+            System.Drawing.Rectangle.Empty,
+            new System.Drawing.Rectangle(800,120,440,96),
+            OcrRegionProfile.For("DeepSeek"));
+        Assert(!computed.IsEmpty && computed.Bottom<=588 && computed.Left>=200,"region excludes sidebar and composer");
+        Assert(!computed.IntersectsWith(new System.Drawing.Rectangle(800,120,440,96)),"region excludes overlay bar");
+
+        // 7. Scroll stitch deduplicates overlaps while preserving legitimate repeats
+        string stitched=LongReplyStitcher.Stitch(new[]{
+            "First paragraph explains the fix.\nSecond distinctive overlapping line here.",
+            "Second distinctive overlapping line here.\nThird paragraph confirms tests passed."
+        });
+        Assert(stitched=="First paragraph explains the fix.\nSecond distinctive overlapping line here.\nThird paragraph confirms tests passed.","scroll stitch deduplicates overlap");
+        string repeatedKeep=LongReplyStitcher.Stitch(new[]{
+            "ok\nok\nUnique ending line number one here."
+        });
+        Assert(repeatedKeep=="ok\nok\nUnique ending line number one here.","legitimate repeats preserved inside chunk");
+        Assert(LongReplyStitcher.SameFrame("same frame text","  same   frame text  "),"same frame detected");
+
+        // 8. Live Windows.Media.Ocr synthetic smoke test (dark + light + Unicode + credential guard)
+        if(WinOcrEngine.IsAvailable){
+            using(var bmp=new System.Drawing.Bitmap(760,120)){
+                bmp.SetResolution(96,96);
+                using(var g=System.Drawing.Graphics.FromImage(bmp)){
+                    g.Clear(System.Drawing.Color.FromArgb(20,24,33));
+                    g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                    using(var f=new System.Drawing.Font("Segoe UI",18f,System.Drawing.FontStyle.Regular,System.Drawing.GraphicsUnit.Pixel))
+                    using(var br=new System.Drawing.SolidBrush(System.Drawing.Color.White))
+                        g.DrawString("Hybrid OCR verification passed cleanly in memory.",f,br,new System.Drawing.RectangleF(20,36,720,60));
+                }
+                var liveWin=WinOcrEngine.RecognizeAsync(bmp,1.5,System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                Assert(liveWin.Ok && liveWin.Text.IndexOf("Hybrid",StringComparison.OrdinalIgnoreCase)>=0 &&
+                    liveWin.Text.IndexOf("verification",StringComparison.OrdinalIgnoreCase)>=0,"live win ocr dark synthetic text");
+            }
+            using(var secBmp=new System.Drawing.Bitmap(760,100)){
+                using(var g=System.Drawing.Graphics.FromImage(secBmp)){
+                    g.Clear(System.Drawing.Color.White);
+                    using(var f=new System.Drawing.Font("Segoe UI",18f,System.Drawing.FontStyle.Regular,System.Drawing.GraphicsUnit.Pixel))
+                    using(var br=new System.Drawing.SolidBrush(System.Drawing.Color.Black))
+                        g.DrawString("api_key=example_secret_value_12345",f,br,new System.Drawing.RectangleF(20,30,720,50));
+                }
+                var secWin=WinOcrEngine.RecognizeAsync(secBmp,1.5,System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                bool secBlocked=false;
+                try{Bridge.Guard(secWin.Text);}catch{secBlocked=true;}
+                Assert(secBlocked,"credential-like OCR text blocked by Bridge.Guard");
+            }
+        }
+
+        // 9. Live Tesseract synthetic smoke test (when installed)
+        if(TesseractAdapter.IsAvailable){
+            using(var bmp=new System.Drawing.Bitmap(760,120)){
+                using(var g=System.Drawing.Graphics.FromImage(bmp)){
+                    g.Clear(System.Drawing.Color.FromArgb(20,24,33));
+                    g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                    using(var f=new System.Drawing.Font("Segoe UI",18f,System.Drawing.FontStyle.Regular,System.Drawing.GraphicsUnit.Pixel))
+                    using(var br=new System.Drawing.SolidBrush(System.Drawing.Color.White))
+                        g.DrawString("Tesseract fallback check passed cleanly.",f,br,new System.Drawing.RectangleF(20,36,720,60));
+                }
+                var liveTess=TesseractAdapter.RecognizeAsync(bmp,6,5000,System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                Assert(liveTess.Ok && liveTess.Text.IndexOf("Tesseract",StringComparison.OrdinalIgnoreCase)>=0 &&
+                    liveTess.AverageConfidence.HasValue,"live tesseract dark synthetic text and confidence");
+            }
+        }
+
+        // 10. ExtractionRules OCR defaults + custom JSON merge
+        string ocrJson=Path.Combine(Path.GetTempPath(),"aicont-ocr-rules-test.json");
+        File.WriteAllText(ocrJson,"{\"ocr\":{\"enabled\":false,\"scale\":2.0,\"tesseract_psm\":11,\"max_scroll_steps\":3}}");
+        var ocrLoaded=ExtractionRules.Load(ocrJson);
+        File.Delete(ocrJson);
+        Assert(!ocrLoaded.OcrEnabled && ocrLoaded.OcrScale==2.0 && ocrLoaded.TesseractPsm==11 && ocrLoaded.OcrMaxScrollSteps==3,"ocr json config parsed");
+
+        // 11. v0.7.1 — 9 apps, 72 ordered pairs, Claude Desktop & Claude Web, 44x44 logo
+        Assert(Bridge.Names.Length==9,"9 supported apps in registry");
+        int pairCount72=0;
+        foreach(string a in Bridge.Names) foreach(string b in Bridge.Names) {
+            if(a==b) continue;
+            pairCount72++;
+            var p72=new Pair{Left=a,Right=b};
+            p72.Follow(b);
+            Assert(p72.Left==b && p72.Right==a,"pair reverse "+a+"<->"+b);
+        }
+        Assert(pairCount72==72,"72 ordered source-destination pairs verified");
+        Assert(Bridge.Web("Claude Web") && !Bridge.Web("Claude"),"claude web vs desktop platform");
+        Assert(Bridge.CleanEditor("\n","Claude")=="" && Bridge.CleanEditor("\r\n","Claude Web")=="","claude empty ProseMirror paragraph normalized");
+        Assert(Bridge.CleanEditor("draft text","Claude")=="draft text","claude real draft preserved");
+        Assert(Bridge.CopyIndex("Claude",new[]{"Copy","Retry","Good response"})==0,"claude response copy with Retry+Good");
+        Assert(Bridge.CopyIndex("Claude Web",new[]{"Copied","Good response","Bad response"})==0,"claude copied rename allowed");
+        Assert(Bridge.CopyIndex("Claude",new[]{"Copy"})==-1,"claude bare trailing code copy rejected");
+        Assert(Bridge.CopyIndex("Claude",new[]{"Copy","Retry","Edit message"})==-1,"claude newer user prompt rejects older reply");
+        Assert(Bridge.CopyIndex("Claude Web",new[]{"Retry","Copy"})==1,"claude retry then copy fallback");
+        var claudeExpl=Bridge.Explanation("Claude can make mistakes\nView artifact\nSearched the web\nFinal verified answer.");
+        Assert(claudeExpl=="Final verified answer.","claude chrome stripped from explanation");
+        Assert(OcrRegionProfile.For("Claude").LeftRatio>=0.19 && OcrRegionProfile.For("Claude Web").BottomRatio<=0.85,"claude ocr region excludes sidebar and composer");
+        Assert(Cdp.SiteOf("https://claude.ai/chat/123")=="Claude Web","cdp recognizes claude.ai");
+        var claudePrompt=PromptProtocol.Build("Project Continuation","Claude","", "");
+        Assert(claudePrompt.Contains("Claude-specific rules") && claudePrompt.Contains("artifact controls"),"claude-specific prompt template rules");
+        Assert(PromptProtocol.Variants.Contains("Code Review") && PromptProtocol.Variants.Contains("Project Continuation") && PromptProtocol.Variants.Contains("Detailed Handoff"),"claude prompt variants present");
+        Assert(HoverLayout.LogoSize==44,"floating logo size is 44px");
+        Assert(Bridge.ChatKey("Claude Web","https://claude.ai/chat/abc")=="Claude Web|https://claude.ai/chat/abc","claude web chat key pinned");
+        Assert(Bridge.ChatKey("Claude Web","http://claude.ai/chat/abc")==null,"claude web rejects http");
+        Assert(Bridge.ChatKey("Claude Web","https://claude.ai.evil.org/chat/abc")==null,"claude web rejects lookalike host");
 
         Console.WriteLine(passed+" checks passed. No live sends.");
     }

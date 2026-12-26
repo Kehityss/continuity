@@ -1,18 +1,29 @@
 # AI-Continuity Relay (browser extension)
 
-A Manifest V3 Chrome extension that relays the **last assistant
-message** between chat tabs on three supported sites — Devin
-(`app.devin.ai`), DeepSeek (`chat.deepseek.com`), and Gemini
-(`gemini.google.com`) — with **one button press per direction**. It
-is a convenience wrapper around chat UIs — it is independent of the
-`aicont` Python core and shares no code with it.
+The Chrome extension supports Gemini, DeepSeek, Devin Web and ChatGPT. Use the Windows overlay for installed apps.
+
+**Send** uses highlighted text first, then a recent selection copied in this tab, then the latest finished answer. A browser copy expires after two minutes, leaving the tab or a send attempt. The extension never reads the system clipboard. Use the desktop Clipboard mode for an external copy.
+
+Automatic extraction uses the newest recognized turn, skips code blocks and hidden controls, and checks that the answer stays stable. It stops on a visible generation control or an uncertain result. A reply under 20 characters needs manual selection. Preview before sharing sensitive material. UI changes and unmarked logs can affect detection.
+
+## Visibility
+
+Open the extension popup and switch **Show overlay automatically** on or off. The choice persists and applies immediately in connected tabs. **Settings** retains individual site exceptions. The X hides the shortcut for the current visit only. Switch tabs and return or refresh to bring it back. This controls the Chrome toolbar independently of the Windows tray switch.
+
+The relay checks the destination before sending. If delivery cannot be confirmed, check the receiving conversation before retrying. Automatic exchanges stop if the chat address changes.
+
+## Compact toolbar
+
+The source follows the active chat. Choose the destination on the right and click **Send**. **Copy** reads the final answer without sending. **Auto** starts a separate, confirmed multi-round exchange. The three dots show history and diagnostics. Colors follow the page automatically. The toolbar respects reduced transparency, motion and high contrast preferences.
+
+Devin Web requires an enabled chat editor. Search and command fields are excluded even with older saved selectors. If its chat is unavailable, use the desktop overlay with Devin Local.
 
 ## Share a reply
 
 1. Open the two chats you want to use. Keep one tab per service if possible.
 2. On the chat you want to share from, click the green AI Continuity icon.
 3. Read the preview. Scroll inside it for longer answers. Refresh if the answer changes.
-4. Choose the other chat and click **Send to**. Only the displayed reply is sent.
+4. Choose the other chat and click **Send**. Only the displayed reply is sent.
 
 Opening the popup never sends a message. If the other service has multiple tabs, the most recently used one receives the reply. Check the destination first. If its composer already contains a draft, the extension stops. The extension cannot verify account charges. Use only chats with confirmed included usage and check that the text is safe to share.
 
@@ -92,6 +103,12 @@ the extension does not have).
 Open **Settings > Advanced settings > Check this tab**. This checks the active chat without sending anything. The input and send button should be found. Some controls are only visible while the chat is generating an answer. If needed, change the rules under **Edit site selectors**, save, then check again.
 
 ## Auto-bounce (hands-off relay rounds)
+
+For a DeepSeek exchange, open the intended DeepSeek conversation and a second
+supported chat in Chrome. Pick the destination in the Relay bar, click **Auto**,
+and confirm the round count. Each round sends a completed reply in each
+direction. The exchange stops if either conversation changes or a completed
+reply cannot be verified. Press Escape to stop future transfers.
 
 The overlay's **Auto** button asks for confirmation before starting the selected rounds between
 the current tab's site and the picked target — confirm the message count before starting:

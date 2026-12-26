@@ -37,7 +37,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .providers import ProviderAdapter, ProviderError, ProviderRegistry
+from .providers import ProviderAdapter, ProviderError, ProviderRegistry, guard_text
 from .local import model_slot
 from .state import (
     STEP_FAILED,
@@ -278,14 +278,35 @@ class TaskRunner:
                 self.store.mark_join_done(task_id, next_idx, fence)
                 continue
 
+            # A persisted pin takes precedence over task-level fallback.
+            candidates = providers
+            if step.get("via"):
+                from .routing import directed
+                try:
+                    candidates = [p for p in directed(task.route, step["via"]).providers
+                                  if not getattr(p, "remote", False) or not task.context]
+                except ValueError:
+                    candidates = []
+                if not candidates:
+                    self.store.set_waiting(task_id, time.time() + self._backoff(1),
+                                           "pinned provider unavailable", fence)
+                    return TASK_WAITING
+
             # Finalizing a checkpoint or a join requires no inference.
-            if not providers:
+            if not candidates:
                 self.store.set_failed(task_id, "no providers registered", fence)
                 return TASK_FAILED
 
             prompt = checkpoint_prompt(self.store, task, step["prompt"])
+            if task.route in ("local", "public"):
+                try:
+                    guard_text(prompt)
+                except ProviderError:
+                    self.store.mark_step_failed(task_id, next_idx, fence)
+                    self.store.set_failed(task_id, "handoff text rejected", fence)
+                    return TASK_FAILED
             ok, last_err, retry_at = self._run_step_with_fallback(
-                task_id, next_idx, prompt, providers, fence, deadline
+                task_id, next_idx, prompt, candidates, fence, deadline
             )
             if ok:
                 if cfg.stop_after_step and self.store.pending_step_index(task_id) is not None:
@@ -418,6 +439,8 @@ class TaskRunner:
                 try:
                     timeout = min(self.config.step_timeout, deadline - time.monotonic())
                     output = self._complete(provider, prompt, fence, timeout)
+                    if getattr(provider, "remote", False) or getattr(provider, "local_runtime", False):
+                        guard_text(output)
                 except LeaseLostError:
                     raise
                 except ProviderError as e:

@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS steps (
     validate_error   TEXT,
     depends_on       TEXT,
     is_join          INTEGER NOT NULL DEFAULT 0,
+    via              TEXT,
     PRIMARY KEY (task_id, idx)
 );
 
@@ -169,6 +170,7 @@ STEP_COLUMNS = {
     "validate_error": "TEXT",
     "depends_on": "TEXT",
     "is_join": "INTEGER NOT NULL DEFAULT 0",
+    "via": "TEXT",
 }
 
 
@@ -247,6 +249,9 @@ MIGRATIONS = [
     (7, "fan-out-joins",
      (("column", "tasks", "parent_id"), ("column", "steps", "is_join")),
      _apply_v7_fanout),
+    (8, "step-provider",
+     (("column", "steps", "via"),),
+     _apply_columns("steps", ("via",))),
 ]
 
 CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]
@@ -692,10 +697,15 @@ class StateStore:
                 vspec = ""
                 deps_json = None
                 is_join = 0
+                via = None
                 if isinstance(item, dict):
                     prompt = str(item.get("prompt", ""))
                     needs = 1 if item.get("approval") else 0
                     is_join = 1 if item.get("join") else 0
+                    via = item.get("via")
+                    if via is not None and (not isinstance(via, str) or not via or
+                                            is_join or route not in ("local", "public")):
+                        raise ValueError("invalid step provider")
                     if item.get("validate"):
                         vspec = canonical_spec(str(item["validate"]))
                     raw_deps = item.get("depends_on") or []
@@ -710,8 +720,8 @@ class StateStore:
                     prompt, needs = str(item), 0
                 self._conn.execute(
                     "INSERT INTO steps (task_id, idx, prompt, needs_approval,"
-                    " validate_spec, depends_on, is_join) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (task_id, idx, prompt, needs, vspec, deps_json, is_join),
+                    " validate_spec, depends_on, is_join, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (task_id, idx, prompt, needs, vspec, deps_json, is_join, via),
                 )
         return self.get_task(task_id)  # type: ignore[return-value]
 

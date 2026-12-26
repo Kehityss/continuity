@@ -22,6 +22,21 @@ internal sealed class RecentCopy {
     }
 }
 
+// Manual Off survives a restart. Closing the bar dismisses that chat visit until toggled or restarted.
+internal sealed class OverlayVisibility {
+    public bool Enabled=true;
+    readonly System.Collections.Generic.HashSet<string> dismissed=new System.Collections.Generic.HashSet<string>();
+    static string Key(IntPtr window,string key){return window.ToInt64()+"|"+(key??"");}
+    public void CloseVisit(IntPtr window,string key){if(window!=IntPtr.Zero && key!=null) dismissed.Add(Key(window,key));}
+    public void Enable(){Enabled=true;dismissed.Clear();}
+    public void Disable(){Enabled=false;dismissed.Clear();}
+    public void Toggle(){Enabled=!Enabled;dismissed.Clear();}
+    public bool ShouldShow(IntPtr window,string key){
+        if(!Enabled || key==null || window==IntPtr.Zero) return false;
+        return !dismissed.Contains(Key(window,key));
+    }
+}
+
 internal static class Transfer {
     public const string Incomplete = "paste_incomplete: Incomplete paste. Not sent.";
     public const string UnsentDraft = "unsent_draft: Draft kept. Not sent.";
@@ -31,7 +46,7 @@ internal static class Transfer {
         var kinds=new[]{"Selection","Clipboard","Prompt","Reply"};
         var readers=new[]{selection,copied,draft};
         for(int i=0;i<kinds.Length;i++) {
-            if(mode!="Auto" && mode!=kinds[i]) continue;
+            if(mode=="Auto" ? kinds[i]=="Prompt" : mode!=kinds[i]) continue;
             var text=i==3 ? await reply() : readers[i]();
             if(String.IsNullOrWhiteSpace(text)) continue;
             Bridge.Guard(text);

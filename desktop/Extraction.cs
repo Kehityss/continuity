@@ -45,6 +45,11 @@ internal sealed class ExtractionRules {
     public int PollMs = 500;
     public int TimeoutMs = 30000;
     public int StablePolls = 2;
+    public bool OcrEnabled = true;
+    public double OcrScale = 1.5;
+    public int TesseractPsm = 6;
+    public int TesseractTimeoutMs = 4000;
+    public int OcrMaxScrollSteps = 4;
     public List<string> IntermediateMarkers = new List<string>();
     public List<string> IgnorePatterns = new List<string>();
     public List<string> IgnoreRoles = new List<string>();
@@ -94,7 +99,7 @@ internal sealed class ExtractionRules {
         // CDP debug ports per app — only used when the matching env var
         // is unset; probing still required before any CDP use.
         r.CdpPorts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) {
-            { "ChatGPT", 9229 }, { "Devin", 9222 }, { "Antigravity", 9224 }
+            { "ChatGPT", 9229 }, { "Devin", 9222 }, { "Antigravity", 9224 }, { "Claude", 9226 }
         };
         r.Apps["DeepSeek"] = new AppRules {
             FinalAnswerPatterns = new List<string> { @"ds-message" },
@@ -122,6 +127,14 @@ internal sealed class ExtractionRules {
         ApplyScalars(r, top);
         // "completion" sub-object carries the same timing knobs.
         ApplyScalars(r, AsDict(root, "completion"));
+        var ocr = AsDict(root, "ocr");
+        if (ocr != null) {
+            var oe = BoolOf(ocr, "enabled"); if (oe.HasValue) r.OcrEnabled = oe.Value;
+            var os = DoubleOf(ocr, "scale"); if (os.HasValue && os.Value >= 0.5 && os.Value <= 4.0) r.OcrScale = os.Value;
+            var psm = IntOf(ocr, "tesseract_psm"); if (psm.HasValue && psm.Value >= 0 && psm.Value <= 13) r.TesseractPsm = psm.Value;
+            var tt = IntOf(ocr, "tesseract_timeout_ms"); if (tt.HasValue && tt.Value >= 500 && tt.Value <= 30000) r.TesseractTimeoutMs = tt.Value;
+            var ms = IntOf(ocr, "max_scroll_steps"); if (ms.HasValue && ms.Value >= 1 && ms.Value <= 8) r.OcrMaxScrollSteps = ms.Value;
+        }
         r.CdpPorts = MergePorts(r.CdpPorts, AsDict(root, "cdp_ports"));
         r.IntermediateMarkers = MergeList(r.IntermediateMarkers, ListOf(top, "intermediate_markers"));
         r.IgnorePatterns = MergeList(r.IgnorePatterns, ListOf(top, "ignore_patterns"));
@@ -177,6 +190,20 @@ internal sealed class ExtractionRules {
         object v;
         if (!d.TryGetValue(key, out v) || v == null) return null;
         try { return Convert.ToInt32(v); } catch { return null; }
+    }
+
+    static double? DoubleOf(Dictionary<string, object> d, string key) {
+        if (d == null) return null;
+        object v;
+        if (!d.TryGetValue(key, out v) || v == null) return null;
+        try { return Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture); } catch { return null; }
+    }
+
+    static bool? BoolOf(Dictionary<string, object> d, string key) {
+        if (d == null) return null;
+        object v;
+        if (!d.TryGetValue(key, out v) || v == null) return null;
+        try { return Convert.ToBoolean(v); } catch { return null; }
     }
 
     static Dictionary<string, int> MergePorts(Dictionary<string, int> existing,
@@ -338,7 +365,11 @@ internal static class SmartExtract {
             res.Picked = pick.Describe();
             return res;
         }
-        if (MatchAny(markers, text)) {
+        // The shipped marker has three literal dots. Treating them as
+        // regex wildcards rejected final prose such as "thinking/tool blocks".
+        var checkedMarkers=markers.Select(m=>String.Equals(m,"Thinking...",StringComparison.OrdinalIgnoreCase)
+            ? @"(?m)^\s*Thinking(?:\.\.\.|\u2026)" : m);
+        if (MatchAny(checkedMarkers, text)) {
             res.Error = "intermediate-markers";
             res.Picked = pick.Describe();
             return res;

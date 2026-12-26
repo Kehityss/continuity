@@ -1,8 +1,8 @@
 /* global AICONT_SITE */
 'use strict';
 
-// Per-site extraction registry. Every extractor receives a DOMParser
-// snapshot document (never the live DOM) plus that site's selector spec,
+// Per-site extraction registry. Extractors query the live document or a test
+// snapshot and only modify a clone of the selected answer,
 // and returns {ok:true,text,confidence,filtered} or
 // {ok:false,errorCode:'extractor_empty'}.
 (function () {
@@ -22,7 +22,9 @@
   // Snapshot documents have no layout — treat an element as visible unless
   // it is explicitly hidden.
   function visibleish(el) {
-    if (!el) return false;
+    if (!el || el.closest('aside,nav,[role="navigation"],[role="complementary"],[hidden],[inert],[aria-hidden="true"]')) return false;
+    if (el.ownerDocument.defaultView && (getComputedStyle(el).visibility === 'hidden' ||
+        (!el.getClientRects().length && getComputedStyle(el).display !== 'contents'))) return false;
     if (el.hidden) return false;
     if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
     if (el.closest && el.closest('[hidden], [aria-hidden="true"]')) return false;
@@ -68,20 +70,6 @@
       }
     }
     return out;
-  }
-
-  // First selector (priority order) that yields matches; returns its
-  // elements in document order.
-  function queryFirstGroup(doc, sel) {
-    for (const s of toSelectorList(sel)) {
-      for (const part of splitSelectorAlternatives(s)) {
-        let list;
-        try { list = Array.from(doc.querySelectorAll(part)); }
-        catch (e) { continue; }
-        if (list.length) return list;
-      }
-    }
-    return [];
   }
 
   let currentIgnores = [];
@@ -135,7 +123,7 @@
       .replace(/\r\n?/g, '\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
-    if (clean.length < MIN_TEXT) {
+    if (/^(?:Tip:|Thinking\.\.\.|Running command|Calling tool|Reasoning:|Tool output:|<think>|Devin is awaiting instructions)/im.test(clean) || clean.length < MIN_TEXT) {
       return { ok: false, errorCode: 'extractor_empty', filtered: filtered || [] };
     }
     const w = words(clean);
@@ -153,140 +141,79 @@
 
   function cleanClone(el, spec, extraRemovals) {
     const clone = el.cloneNode(true);
-    currentIgnores = noiseOf(spec).slice();
+    if (el.ownerDocument.defaultView) {
+      const originals = el.querySelectorAll('*');
+      const copies = clone.querySelectorAll('*');
+      originals.forEach((node, i) => {
+        const style = getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden') copies[i].remove();
+      });
+    }
+    currentIgnores = noiseOf(spec).concat([
+      '.sr-only, button, [role=button], [role=toolbar], [role=log], [role=status], aside, nav, pre, code-block, script, style, svg',
+      '[hidden], [inert], [aria-hidden=true], [style*="display: none"], [style*="display:none"]',
+      'model-thoughts, .ds-think-content, .ds-markdown-thinking, [data-role=tool], [data-role=reasoning], [data-role=thinking]',
+      '[data-testid*="tool-call"], [data-testid*="reasoning"], [data-testid*="thought"], [class*="thought" i], .tool-output, .execution-log, .thinking, .reasoning, .file-diff'
+    ]);
     for (const sel of extraRemovals || []) {
       for (const n of queryAll(clone, sel)) n.remove();
     }
     for (const ns of currentIgnores) {
       for (const n of queryAll(clone, ns)) n.remove();
     }
-    return serialize(clone);
+    return serialize(clone)
+      .replace(/^```[^\n]*\n[\s\S]*?^```\s*$/gm, '')
+      .replace(/^(?:\[(?:DEBUG|TRACE|INFO|WARN|ERROR)\]|PS [A-Z]:\\|diff --git |@@ ).*$/gmi, '').trim();
   }
 
-  function lastVisible(els) {
-    for (let i = els.length - 1; i >= 0; i--) {
-      if (visibleish(els[i])) return els[i];
-    }
-    return els.length ? els[els.length - 1] : null;
+  function last(root, selector) {
+    return Array.from(root.querySelectorAll(selector)).filter(visibleish).at(-1);
   }
 
-  // ---- ChatGPT: the thread can render twice; dedupe by data-turn-key.
-  // Prefer a turn containing h4[data-conversation-role="assistant"]
-  // (the h4 itself is a label, removed before reading). Fallback:
-  // [data-message-author-role="assistant"], then spec selectors.
+  // Resolve the newest turn first. A newer prompt, blank answer, or tool-only
+  // turn must never cause a search backwards through older messages.
+  function answer(el, spec, label) {
+    if (!el || el.closest('[aria-busy=true],[data-streaming=true],[data-state=streaming]') ||
+        el.querySelector('[aria-busy=true],[data-streaming=true],[data-state=streaming]')) return finish('');
+    return finish(cleanClone(el, spec, ['[data-conversation-role]', 'user-query']), [label]);
+  }
+
   function chatgpt(doc, spec) {
-    const s = spec || {};
-    const filtered = [];
-
-    const turns = queryAll(doc, '[data-turn-key]');
-    if (turns.length) {
-      const groups = new Map();
-      for (const el of turns) {
-        const key = el.getAttribute('data-turn-key') || '';
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(el);
-      }
-      const keys = Array.from(groups.keys());
-      const lastKey = keys[keys.length - 1];
-      const group = groups.get(lastKey) || [];
-      let pick = null;
-      for (const el of group) {
-        if (el.querySelector && el.querySelector('h4[data-conversation-role="assistant"]')) {
-          pick = el;
-          break;
-        }
-      }
-      if (!pick) pick = lastVisible(group) || group[group.length - 1];
-      if (pick) {
-        const text = cleanClone(pick, s,
-          ["h4[data-conversation-role='assistant']",
-           'h4[data-conversation-role="assistant"]']);
-        if (text.length >= MIN_TEXT) {
-          filtered.push('data-turn-key dedupe');
-          return finish(text, filtered);
-        }
-      }
-    }
-
-    const roleEls = queryAll(doc, "[data-message-author-role='assistant']");
-    const el = lastVisible(roleEls);
-    if (el) {
-      const text = cleanClone(el, s);
-      if (text.length >= MIN_TEXT) return finish(text, filtered);
-    }
-
-    const specEls = queryFirstGroup(doc, s.last_assistant_message);
-    const specEl = lastVisible(specEls);
-    if (specEl) {
-      const text = cleanClone(specEl, s);
-      if (text.length >= MIN_TEXT) return finish(text, filtered);
-    }
-    return { ok: false, errorCode: 'extractor_empty', filtered };
+    const el = last(doc, '[data-turn-key],[data-message-author-role]');
+    if (!el || !(el.matches('[data-message-author-role=assistant]') ||
+        el.querySelector('[data-conversation-role=assistant]'))) return finish('');
+    return answer(el, spec, 'assistant');
   }
 
-  // ---- Gemini: last visible model-response / message-content /
-  // data-test-id*="model-response" / .model-response-text.
   function gemini(doc, spec) {
-    const s = spec || {};
-    const sels = [
-      'model-response',
-      'message-content',
-      '[data-test-id*=\'model-response\']',
-      '.model-response-text',
-    ];
-    sels.push(...toSelectorList(s.last_assistant_message));
-    for (const sel of sels) {
-      const els = queryAll(doc, sel);
-      const el = lastVisible(els);
-      if (!el) continue;
-      const text = cleanClone(el, s);
-      if (text.length >= MIN_TEXT) return finish(text, ['gemini:' + sel]);
-    }
-    return { ok: false, errorCode: 'extractor_empty', filtered: [] };
+    const el = last(doc, 'model-response,user-query,[data-test-id=model-response],[data-test-id=user-query],.model-response-text');
+    if (!el || el.matches('user-query,[data-test-id=user-query]')) return finish('');
+    return answer(el, spec, 'model-response');
   }
 
-  // ---- DeepSeek: last .ds-message containing .ds-markdown; strip
-  // thinking blocks first. Fallback: last .ds-markdown.
   function deepseek(doc, spec) {
-    const s = spec || {};
-    const msgs = queryAll(doc, '.ds-message');
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const md = msgs[i].querySelector('.ds-markdown');
-      if (!md || !visibleish(md)) continue;
-      const text = cleanClone(md, s,
-        ['.ds-think-content', '.ds-markdown-thinking']);
-      if (text.length >= MIN_TEXT) return finish(text, ['ds-message']);
-    }
-    const mds = queryAll(doc, '.ds-markdown');
-    const el = lastVisible(mds);
-    if (el) {
-      const text = cleanClone(el, s,
-        ['.ds-think-content', '.ds-markdown-thinking']);
-      if (text.length >= MIN_TEXT) return finish(text, ['ds-markdown fallback']);
-    }
-    return { ok: false, errorCode: 'extractor_empty', filtered: [] };
+    const el = last(doc, '.ds-message');
+    if (!el || el.matches('.d29f3d7d,[data-role=user]')) return finish('');
+    const main = last(el, '.ds-assistant-message-main-content') ||
+      Array.from(el.querySelectorAll('.ds-markdown')).filter(n => visibleish(n) &&
+        !n.closest('.ds-think-content,.ds-markdown-thinking,[data-role=reasoning]')).at(-1);
+    if (el.closest('.ds-virtual-list-visible-items') &&
+        !(el.nextElementSibling?.querySelectorAll('.ds-button').length >= 3)) return finish('');
+    return answer(main, spec, 'ds-message');
   }
 
-  // ---- Devin: live app.devin.ai turns plus [data-slot] fallback.
   function devin(doc, spec) {
-    const s = spec || {};
-    const sels = [
-      "[data-message-author='devin'] .prose-main",
-      "[data-message-author='devin']",
-      '.prose-main',
-      "[data-role='assistant']",
-      '[data-slot=\'message\']',
-      '[data-slot=\'thread-column\'] > *',
-    ];
-    sels.push(...toSelectorList(s.last_assistant_message));
-    for (const sel of sels) {
-      const els = queryAll(doc, sel);
-      const el = lastVisible(els);
-      if (!el) continue;
-      const text = cleanClone(el, s);
-      if (text.length >= MIN_TEXT) return finish(text, ['devin:' + sel]);
-    }
-    return { ok: false, errorCode: 'extractor_empty', filtered: [] };
+    const el = last(doc, '[data-message-author],[data-message-author-role],[data-role=assistant],[data-role=user],[data-slot=message]');
+    if (!el || el.matches('[data-role=user],[data-message-author=user],[data-message-author-role=user]') ||
+        !el.closest('[data-message-author=devin],[data-message-author=assistant],[data-role=assistant],[data-message-author-role=assistant]')) return finish('');
+    return answer(last(el, '.prose-main') || el, spec, 'devin');
+  }
+
+  function claude(doc, spec) {
+    const el = last(doc, '[data-testid="user-message"],.font-claude-response,.font-claude-message');
+    if (!el || el.matches('[data-testid="user-message"]')) return finish('');
+    if (el.closest('[data-is-streaming=true]')) return finish('');
+    return answer(el, spec, 'claude');
   }
 
   window.AIContExtractors = {
@@ -295,5 +222,6 @@
     gemini,
     deepseek,
     devin,
+    claude,
   };
 })();

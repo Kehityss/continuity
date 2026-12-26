@@ -1,13 +1,13 @@
 {
   "manifest_version": 3,
   "name": "AI-Continuity Relay",
-  "version": "0.6.0",
+  "version": "0.6.6",
   "icons": {
     "16": "icon16.png",
     "32": "icon32.png",
     "128": "icon128.png"
   },
-  "description": "Preview, copy, and relay replies seamlessly between Devin, DeepSeek, Gemini, and ChatGPT chats.",
+  "description": "Preview, copy, and relay replies seamlessly between Devin, DeepSeek, Gemini, ChatGPT, and Claude chats.",
   "permissions": [
     "tabs",
     "scripting",
@@ -23,7 +23,8 @@
     "https://chat.deepseek.com/*",
     "https://gemini.google.com/*",
     "https://chatgpt.com/*",
-    "https://chat.openai.com/*"
+    "https://chat.openai.com/*",
+    "https://claude.ai/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -85,6 +86,20 @@
         "overlay.css"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://claude.ai/*"
+      ],
+      "js": [
+        "content-claude.js",
+        "extractors.js",
+        "content-common.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
+      "run_at": "document_idle"
     }
   ],
   "web_accessible_resources": [
@@ -97,7 +112,8 @@
         "https://chat.deepseek.com/*",
         "https://gemini.google.com/*",
         "https://chatgpt.com/*",
-        "https://chat.openai.com/*"
+        "https://chat.openai.com/*",
+        "https://claude.ai/*"
       ]
     }
   ],
@@ -106,7 +122,8 @@
     "default_title": "AI Continuity",
     "default_icon": {
       "16": "icon16.png",
-      "32": "icon32.png"
+      "32": "icon32.png",
+      "128": "icon128.png"
     }
   }
 }

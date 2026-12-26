@@ -96,6 +96,7 @@ internal sealed class Cdp {
         if (u.Host == "chat.deepseek.com") return "DeepSeek";
         if (u.Host == "gemini.google.com") return "Gemini";
         if (u.Host == "chatgpt.com" || u.Host == "chat.openai.com") return "ChatGPT";
+        if (u.Host == "claude.ai") return "Claude Web";
         if (u.Host.EndsWith("devin.ai", StringComparison.OrdinalIgnoreCase)) return "Devin";
         if (u.Host.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
             return "Antigravity";
@@ -108,12 +109,15 @@ internal sealed class Cdp {
         switch (site) {
             case "ChatGPT":
                 return "#prompt-textarea, form div.ProseMirror[contenteditable='true'], form [contenteditable='true'][role='textbox']";
+            case "Claude":
+            case "Claude Web":
+                return "fieldset div.ProseMirror[contenteditable='true'], div[contenteditable='true'].ProseMirror, [data-testid='chat-input'][contenteditable='true']";
             case "Gemini":
                 return ".ql-editor, rich-textarea [contenteditable='true'], [contenteditable='true'][role='textbox']";
             case "DeepSeek":
                 return "#chat-input, textarea";
             case "Devin":
-                return "textarea[placeholder], [contenteditable='true'][role='textbox'], [data-slot='composer'] [contenteditable='true'], div.ProseMirror";
+                return "[data-slate-editor='true'][contenteditable='true'], [data-slot='composer'] textarea, [data-slot='composer'] [contenteditable='true'], form .ProseMirror[contenteditable='true'], textarea[placeholder*='message' i]";
             case "Antigravity":
                 return "[contenteditable='true'], textarea";
         }
@@ -126,23 +130,29 @@ internal sealed class Cdp {
             case "ChatGPT":
                 sels = "[data-message-author-role='assistant'], [data-turn-key]";
                 break;
+            case "Claude":
+            case "Claude Web":
+                sels = ".font-claude-response, .font-claude-message, [data-is-streaming='false'] .font-claude-message";
+                break;
             case "Gemini":
                 sels = "model-response, message-content, [data-test-id*='model-response'], .model-response-text";
                 break;
             case "DeepSeek":
-                sels = ".ds-message .ds-markdown, .ds-markdown";
+                sels = ".ds-message .ds-assistant-message-main-content, .ds-message .ds-markdown, .ds-markdown";
                 break;
             case "Devin":
-                sels = "[data-slot='message'], [data-slot='thread-column'] > *";
+                sels = "[data-message-author='devin'] .prose-main, [data-message-author='devin'], [data-slot='message']";
                 break;
             default:
                 sels = "model-response, message-content, [data-slot='message'], .ds-markdown, [data-message-author-role='assistant'], article";
                 break;
         }
-        // Returns innerText of the LAST match — snapshot-free, live DOM.
+        // Clone the last match and strip chrome/reasoning/logs before reading.
         return "(function(){var els=document.querySelectorAll(" + Json(sels) +
-            ");if(!els.length)return '';var el=els[els.length-1];" +
-            "return (el.innerText||el.textContent||'').slice(-200000);})()";
+            ");if(!els.length)return '';var c=els[els.length-1].cloneNode(true);" +
+            "var rm=c.querySelectorAll('button,[role=button],[role=toolbar],[role=log],[role=status],aside,nav,pre,.sr-only,model-thoughts,.ds-think-content,.ds-markdown-thinking,.tool-output,.execution-log,.thinking,.reasoning');" +
+            "for(var i=0;i<rm.length;i++)rm[i].remove();" +
+            "return (c.innerText||c.textContent||'').slice(-200000);})()";
     }
 
     static string Json(string s) {
@@ -263,35 +273,41 @@ internal sealed class Cdp {
             if (!String.IsNullOrEmpty(existing) &&
                 !String.IsNullOrWhiteSpace(existing))
                 return Transfer.UnsentDraft + " [CDP]";
-            await s.Call("Input.insertText",
-                new Dictionary<string, object> { { "text", text } });
-            if (status != null) status("Checking the complete message…");
-            // Verify readback — length first, then content.
-            string want = Normalize(text);
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            bool matched = false;
-            for (int i = 0; i < 30 && clock.ElapsedMilliseconds < 12000; i++) {
-                await Task.Delay(i == 0 ? 120 : matched ? 200 : 350);
-                var cur = await Evaluate(s, ReadComposerJs(Site));
-                if (cur == null) throw new Exception("Composer unreadable over CDP");
-                var normCur = Normalize(cur);
-                if (normCur == want) {
-                    if (matched) {
-                        // Second consecutive match — press Enter once.
-                        await Enter(s);
-                        return "Submitted in " + Site + " (CDP).";
+            // Once input starts, a lost acknowledgement is ambiguous.
+            // Never fall through to a second transport after that point.
+            try {
+                await s.Call("Input.insertText",
+                    new Dictionary<string, object> { { "text", text } });
+                if (status != null) status("Checking the complete message…");
+                // Verify readback — length first, then content.
+                string want = Normalize(text);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                bool matched = false;
+                for (int i = 0; i < 30 && clock.ElapsedMilliseconds < 12000; i++) {
+                    await Task.Delay(i == 0 ? 120 : matched ? 200 : 350);
+                    var cur = await Evaluate(s, ReadComposerJs(Site));
+                    if (cur == null) throw new Exception("Composer unreadable over CDP");
+                    var normCur = Normalize(cur);
+                    if (normCur == want) {
+                        if (matched) {
+                            // Second consecutive match — press Enter once.
+                            await Enter(s);
+                            return "Submitted in " + Site + " (CDP).";
+                        }
+                        matched = true;
+                    } else {
+                        matched = false;
+                        // Fast-fail obvious truncation: editor holds less
+                        // than the pasted payload after settling.
+                        if (i > 8 && normCur.Length > 0 &&
+                            normCur.Length < want.Length * 0.9)
+                            throw new Exception("paste_incomplete");
                     }
-                    matched = true;
-                } else {
-                    matched = false;
-                    // Fast-fail obvious truncation: editor holds less
-                    // than the pasted payload after settling.
-                    if (i > 8 && normCur.Length > 0 &&
-                        normCur.Length < want.Length * 0.9)
-                        throw new Exception("paste_incomplete");
                 }
+                throw new Exception(Transfer.Incomplete);
+            } catch (Exception) {
+                return "Check "+Site+". Transfer unconfirmed. No retry. [CDP]";
             }
-            throw new Exception(Transfer.Incomplete);
         }
     }
 

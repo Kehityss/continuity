@@ -9,9 +9,10 @@ const SITE_PATTERNS = {
   deepseek: ['https://chat.deepseek.com/*'],
   gemini: ['https://gemini.google.com/*'],
   chatgpt: ['https://chatgpt.com/*', 'https://chat.openai.com/*'],
+  claude: ['https://claude.ai/*'],
 };
 const SITES = Object.keys(SITE_PATTERNS);
-const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini', chatgpt: 'ChatGPT' };
+const LABEL = { devin: 'Devin', deepseek: 'DeepSeek', gemini: 'Gemini', chatgpt: 'ChatGPT', claude: 'Claude' };
 const KEEPALIVE_ALARM = 'aicont-bounce-keepalive';
 const BOUNCE_SESSION_KEY = 'aicont_bounce_state';
 const MAX_BOUNCE_ROUNDS = 10;
@@ -21,10 +22,12 @@ let bounce = null; // {active, abort, originTabId, targetTabId}
 function siteOfUrl(url) {
   try {
     const u = new URL(url);
+    if (u.protocol !== "https:" || u.port || u.username || u.password) return null;
     if (u.hostname === 'chat.deepseek.com') return 'deepseek';
     if (u.hostname === 'gemini.google.com') return 'gemini';
     if (u.hostname === 'app.devin.ai') return 'devin';
     if (u.hostname === 'chatgpt.com' || u.hostname === 'chat.openai.com') return 'chatgpt';
+    if (u.hostname === 'claude.ai') return 'claude';
   } catch (e) { /* not a URL */ }
   return null;
 }
@@ -109,6 +112,7 @@ const CONTENT_FILES = {
   gemini:   ['content-gemini.js',  'extractors.js', 'content-common.js'],
   deepseek: ['content-deepseek.js', 'extractors.js', 'content-common.js'],
   devin:    ['content-devin.js',   'extractors.js', 'content-common.js'],
+  claude:   ['content-claude.js',  'extractors.js', 'content-common.js'],
 };
 const CONTENT_CSS = ['overlay.css'];
 
@@ -142,6 +146,7 @@ async function waitForTabComplete(tabId, timeoutMs = 8000) {
 
 async function ensureContentScript(tabId, site) {
   const pong = await pingContent(tabId);
+  if (pong && pong.site !== site) return {ok:false,errorCode:'target_changed'};
   if (pong && pong.version === EXT_VERSION) {
     return { ok: true, injected: false };
   }
@@ -153,7 +158,9 @@ async function ensureContentScript(tabId, site) {
     };
   }
 
-  let tab = await chrome.tabs.get(tabId);
+  let tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return { ok: false, errorCode: 'target_tab_not_open' };
+  if (siteOfUrl(tab.url) !== site) return {ok:false,errorCode:'target_changed'};
   if (tab.discarded || tab.status === 'unloaded') {
     await chrome.tabs.reload(tabId);
     const complete = await waitForTabComplete(tabId, 8000);
@@ -164,7 +171,9 @@ async function ensureContentScript(tabId, site) {
         detail: 'Target tab did not reload in time. Reload it manually.',
       };
     }
-    tab = await chrome.tabs.get(tabId);
+    tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return { ok: false, errorCode: 'target_tab_not_open' };
+    if (siteOfUrl(tab.url) !== site) return {ok:false,errorCode:'target_changed'};
   }
 
   try {
@@ -189,7 +198,7 @@ async function ensureContentScript(tabId, site) {
   }
 
   const after = await pingContent(tabId);
-  if (!after) {
+  if (!after || after.site !== site || after.version !== EXT_VERSION) {
     return {
       ok: false,
       errorCode: 'content_script_injection_failed',
@@ -199,26 +208,25 @@ async function ensureContentScript(tabId, site) {
   return { ok: true, injected: true };
 }
 
-async function sendToTab(tabId, site, msg) {
-  let firstError = null;
+// Repair the connection using only a ping. A rejected payload may already
+// have been submitted by the receiving chat, so never replay it.
+async function sendToTab(target, site, msg) {
   try {
-    return await chrome.tabs.sendMessage(tabId, msg);
-  } catch (e) {
-    firstError = e;
+    const ready = await ensureContentScript(target.id, site);
+    if (!ready.ok) return ready;
+    const current = await chrome.tabs.get(target.id);
+    if (current.url !== target.url || current.pendingUrl || siteOfUrl(current.url) !== site)
+      return {ok:false, errorCode:'target_changed'};
+  } catch {
+    return {ok:false, errorCode:'target_tab_not_open'};
   }
-
-  const injected = await ensureContentScript(tabId, site);
-  if (!injected.ok) return { ok: false, ...injected };
-
   try {
-    return await chrome.tabs.sendMessage(tabId, msg);
-  } catch (e) {
-    return {
-      ok: false,
-      errorCode: 'receiving_end_missing',
-      detail: String(e && e.message ? e.message : e),
-    };
-  }
+    const result = await chrome.tabs.sendMessage(target.id, {
+      ...msg, expectedSite:site, expectedUrl:target.url
+    });
+    if (result && typeof result.ok === 'boolean') return result;
+  } catch { /* Delivery is uncertain. Do not resend. */ }
+  return {ok:false, errorCode:'delivery_unconfirmed'};
 }
 
 const MAX_HISTORY = 10;
@@ -266,11 +274,16 @@ async function bounceSettings() {
 // One leg: send `text` to `tab`, which pastes, sends, waits for the
 // response to finish streaming, extracts it, and returns the text.
 async function bounceLeg(tab, toSite, text, meta) {
-  return sendToTab(tab.id, toSite, {
+  return sendToTab(tab, toSite, {
     type: 'aicont-bounce-leg',
     text: text,
     meta: meta,
   });
+}
+
+async function sameChat(tab) {
+  const current = await chrome.tabs.get(tab.id).catch(() => null);
+  return current && !current.pendingUrl && current.url === tab.url;
 }
 
 async function runBounce(originTab, originSite, targetTab, targetSite, firstText) {
@@ -295,6 +308,15 @@ async function runBounce(originTab, originSite, targetTab, targetSite, firstText
         bounceStatus('auto-bounce stopped', 'error');
         return;
       }
+      const [originReady, targetReady] = await Promise.all([
+        sameChat(originTab),
+        sameChat(targetTab),
+      ]);
+      if (!originReady || !targetReady) {
+        bounceStatus('Auto stopped because a chat changed.', 'error');
+        return;
+      }
+      if (bounce.abort) return;
       legNo += 1;
       const dir =
         leg.phase === 'out'
@@ -470,6 +492,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      // Another request may have started the loop while the tab lookup ran.
+      if (bounce && bounce.active) {
+        sendResponse({ ok: false, errorCode: 'bounce_busy', error: 'auto-bounce already running' });
+        return;
+      }
       bounce = {
         active: true,
         abort: false,
@@ -528,7 +555,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
 
-    const res = await sendToTab(target.id, toSite, {
+    const res = await sendToTab(target, toSite, {
       type: 'aicont-paste',
       text: text,
     });
@@ -581,6 +608,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === KEEPALIVE_ALARM) { /* no-op wake */ }
 });
+
+if (chrome.tabs && chrome.tabs.onActivated) {
+  chrome.tabs.onActivated.addListener((activeInfo) => {
+    if (activeInfo && activeInfo.tabId) {
+      safeSend(activeInfo.tabId, { type: 'aicont-targets-changed' });
+    }
+  });
+}
 
 chrome.tabs.onCreated.addListener((tab) => {
   if (siteOfUrl(tab && tab.url)) scheduleTargetsRefresh();

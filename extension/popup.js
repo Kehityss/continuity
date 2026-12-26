@@ -6,6 +6,7 @@ const sites = {
   deepseek: ['DeepSeek', ['chat.deepseek.com'], '#365ff2', '#edf1ff', 'M2 10q5-5 11 1 5 4 6-3l-3-3q4-1 5 2l3-1-2 5q-2 10-12 8Q3 18 2 10Zm3 1q3 6 10 5Q9 10 5 11Z', false],
   gemini: ['Gemini', ['gemini.google.com'], '#7554dc', '#f1ecff', 'M12 0Q13 11 24 12Q13 13 12 24Q11 13 0 12Q11 11 12 0Z', false],
   chatgpt: ['ChatGPT', ['chatgpt.com', 'chat.openai.com'], '#10a37f', '#e7f7f2', 'M12 2a5 5 0 0 1 4.6 3.1A5 5 0 0 1 20 12a5 5 0 0 1-3.4 4.7A5 5 0 0 1 12 22a5 5 0 0 1-4.6-3.1A5 5 0 0 1 4 12a5 5 0 0 1 3.4-4.7A5 5 0 0 1 12 2Zm0 4.5A5.5 5.5 0 1 0 17.5 12 5.5 5.5 0 0 0 12 6.5Z', true],
+  claude: ['Claude', ['claude.ai'], '#c96442', '#fdf0eb', 'M12 2l2.1 6.4L20.5 10l-6.4 2.1L12 18.5l-2.1-6.4L3.5 10l6.4-2.1L12 2Z', false],
 };
 const keys = Object.keys(sites);
 const nameOf = site => sites[site][0];
@@ -144,6 +145,18 @@ function describeRounds() {
 }
 async function init() {
   const defaults = await (await fetch(chrome.runtime.getURL('selectors.json'))).json();
+  const master = $('overlay-enabled');
+  master.checked = (await chrome.storage.local.get('aicont_enabled')).aicont_enabled !== false;
+  master.disabled = false;
+  master.onchange = async () => {
+    master.disabled = true;
+    try {
+      await chrome.storage.local.set({aicont_enabled:master.checked});
+    } catch {
+      master.checked = !master.checked;
+      notice('Could not save the overlay setting.', true);
+    } finally {master.disabled = false;}
+  };
   const stored = await chrome.storage.local.get(['aicont_selectors','aicont_overlay', ...Object.values(fields).map(f => f[0])]);
   for (const site of keys) {
     $('switches').insertAdjacentHTML('beforeend', `<label>${badge(site)}${nameOf(site)}<input type="checkbox" id="overlay-${site}"></label>`);
@@ -248,6 +261,7 @@ async function init() {
     a.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
     a.download = 'ai-continuity-settings.json';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
   $('import-cfg').onclick = () => $('import-file').click();
   $('import-file').onchange = async (e) => {

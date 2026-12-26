@@ -178,7 +178,7 @@ class TestMigrationRunner(unittest.TestCase):
             try:
                 store = StateStore(db)
                 store.close()
-                self.assertEqual(calls, [1, 2, 3, 4, 5, 6, 7])
+                self.assertEqual(calls, list(range(1, CURRENT_SCHEMA_VERSION + 1)))
                 calls.clear()
                 store = StateStore(db)   # second open: stamped at 7
                 store.close()
